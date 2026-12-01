@@ -1,0 +1,115 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from myllm.app import create_app
+from myllm.config import Settings
+
+
+class FakeOllama:
+    """Minimal in-memory imitation of the Ollama HTTP API."""
+
+    def __init__(self):
+        self.models = {"llama3.2:1b": {"name": "llama3.2:1b", "size": 1_300_000_000,
+                                       "details": {"family": "llama", "parameter_size": "1.2B"}}}
+        self.blobs: dict[str, bytes] = {}
+        self.created: list[dict] = []
+        self.chats: list[dict] = []
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        body = json.loads(request.content) if request.content and request.method in ("POST", "DELETE") and \
+            not path.startswith("/api/blobs") else {}
+        if path == "/api/version":
+            return httpx.Response(200, json={"version": "0.0.0-test"})
+        if path == "/api/tags":
+            return httpx.Response(200, json={"models": list(self.models.values())})
+        if path == "/api/chat":
+            self.chats.append(body)
+            if body["model"] not in self.models:
+                return httpx.Response(404, json={"error": f"model '{body['model']}' not found"})
+            last = body["messages"][-1]["content"]
+            reply = f"ollama says: {last}"
+            if body.get("stream"):
+                words = reply.split(" ")
+                lines = [json.dumps({"message": {"role": "assistant", "content": (" " if i else "") + w},
+                                     "done": False}) for i, w in enumerate(words)]
+                lines.append(json.dumps({"message": {"role": "assistant", "content": ""}, "done": True,
+                                         "done_reason": "stop", "prompt_eval_count": 7, "eval_count": len(words)}))
+                return httpx.Response(200, content="\n".join(lines).encode())
+            return httpx.Response(200, json={"message": {"role": "assistant", "content": reply}, "done": True,
+                                             "done_reason": "stop", "prompt_eval_count": 7, "eval_count": 3})
+        if path == "/api/embed":
+            return httpx.Response(200, json={"embeddings": [[0.1, 0.2] for _ in body["input"]]})
+        if path.startswith("/api/blobs/"):
+            digest = path.rsplit("/", 1)[1]
+            if request.method == "HEAD":
+                return httpx.Response(200 if digest in self.blobs else 404)
+            data = request.content
+            assert "sha256:" + hashlib.sha256(data).hexdigest() == digest
+            self.blobs[digest] = data
+            return httpx.Response(201)
+        if path == "/api/create":
+            for digest in (body.get("files") or {}).values():
+                if digest not in self.blobs:
+                    return httpx.Response(400, json={"error": f"missing blob {digest}"})
+            self.created.append(body)
+            self.models[body["model"]] = {"name": body["model"], "size": 1, "details": {}}
+            return httpx.Response(200, json={"status": "success"})
+        if path == "/api/delete":
+            self.models.pop(body["model"], None)
+            return httpx.Response(200)
+        if path == "/api/pull":
+            self.models[body["model"]] = {"name": body["model"], "size": 10, "details": {}}
+            lines = [{"status": "pulling manifest"}, {"status": "downloading", "total": 10, "completed": 10},
+                     {"status": "success"}]
+            return httpx.Response(200, content="\n".join(json.dumps(x) for x in lines).encode())
+        return httpx.Response(404, json={"error": f"unhandled {request.method} {path}"})
+
+
+@pytest.fixture
+def fake_ollama():
+    return FakeOllama()
+
+
+@pytest.fixture
+def settings(tmp_path):
+    return Settings(data_dir=tmp_path / "data", admin_token="test-admin-token", ollama_url="http://ollama.test")
+
+
+@pytest.fixture
+def client(settings, fake_ollama):
+    app = create_app(settings, ollama_transport=httpx.MockTransport(fake_ollama.handler))
+    with TestClient(app) as c:
+        c.headers.update({"Authorization": "Bearer test-admin-token"})
+        yield c
+
+
+@pytest.fixture
+def anon(client):
+    """Same app, no credentials."""
+    return TestClient(client.app)
+
+
+def wait_for_job(client, job_id, timeout=120):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        job = client.get(f"/api/jobs/{job_id}").json()
+        if job["status"] not in ("queued", "running"):
+            return job
+        time.sleep(0.2)
+    raise AssertionError(f"job {job_id} did not finish: {job}")
+
+
+def make_model(client, name="assistant", backend="echo", ref="demo", system_prompt="", **extra):
+    r = client.post("/api/models", json={"name": name, "initial_version": {"backend": backend, "ref": ref,
+                                                                           "system_prompt": system_prompt},
+                                         **extra})
+    assert r.status_code == 201, r.text
+    return r.json()

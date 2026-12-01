@@ -1,0 +1,519 @@
+"""Background job runner: fine-tuning (subprocess), evaluations and model imports.
+
+Training jobs run one at a time (they usually own the GPU); evaluations and imports run alongside.
+Job state lives in SQLite, so the queue survives restarts.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import shutil
+import signal
+import tarfile
+import time
+import zipfile
+from pathlib import Path
+from typing import Any
+
+from ..backends.base import BackendError
+from ..backends.hf import hf_available
+from ..db import now
+from ..platform import Platform
+from . import datasets as ds
+from . import evals, registry
+from .inference import chat_once
+
+log = logging.getLogger("myllm.jobs")
+
+TRAIN_SCRIPT = Path(__file__).resolve().parent.parent / "training" / "train.py"
+EVENT_PREFIX = "@@MYLLM "
+TRAIN_KEYS = (
+    "method", "epochs", "learning_rate", "batch_size", "grad_accum", "max_seq_len", "lora_r", "lora_alpha",
+    "lora_dropout", "lora_target_modules", "warmup_ratio", "weight_decay", "val_split", "seed", "max_steps",
+    "gradient_checkpointing", "train_on_prompt", "precision", "logging_steps", "max_grad_norm",
+)
+MAX_HISTORY = 400
+
+
+class JobError(RuntimeError):
+    pass
+
+
+def train_script_config(cfg: dict[str, Any], dataset_path: str, output_dir: str) -> dict[str, Any]:
+    out = {"base_model": cfg["base_model"], "dataset_path": dataset_path, "output_dir": output_dir, "merge": True}
+    for key in TRAIN_KEYS:
+        if cfg.get(key) is not None:
+            out[key] = cfg[key]
+    return out
+
+
+def ollama_model_name(model_name: str, number: int) -> str:
+    return f"myllm-{model_name}:v{number}"
+
+
+class JobRunner:
+    def __init__(self, platform: Platform):
+        self.platform = platform
+        self.db = platform.db
+        self.settings = platform.settings
+        self._wake = asyncio.Event()
+        self._loop_task: asyncio.Task | None = None
+        self._running: dict[int, asyncio.Task] = {}
+        self._types: dict[int, str] = {}
+        self._procs: dict[int, asyncio.subprocess.Process] = {}
+        self._cancel_requested: set[int] = set()
+
+    # -- lifecycle ---------------------------------------------------------
+    async def start(self) -> None:
+        self.db.execute(
+            "UPDATE jobs SET status = 'failed', error = 'Interrupted by a server restart - use Retry', "
+            "finished_at = ? WHERE status = 'running'",
+            [now()],
+        )
+        self._loop_task = asyncio.create_task(self._loop(), name="myllm-job-loop")
+
+    async def stop(self) -> None:
+        if self._loop_task:
+            self._loop_task.cancel()
+        for proc in list(self._procs.values()):
+            _terminate(proc)
+        for task in list(self._running.values()):
+            task.cancel()
+        await asyncio.gather(*self._running.values(), return_exceptions=True)
+
+    # -- public API --------------------------------------------------------
+    def submit(self, job_type: str, config: dict[str, Any], model_id: int | None = None) -> dict[str, Any]:
+        job_id = self.db.insert(
+            "jobs", {"type": job_type, "status": "queued", "model_id": model_id, "config": config,
+                     "metrics": {}, "result": {}, "created_at": now()},
+        )
+        self._wake.set()
+        return self.get(job_id)
+
+    def get(self, job_id: int) -> dict[str, Any]:
+        job = self.db.get("jobs", job_id)
+        if not job:
+            raise registry.NotFound(f"Job {job_id} not found")
+        return job
+
+    def job_dir(self, job_id: int) -> Path:
+        return self.settings.jobs_dir / str(job_id)
+
+    async def cancel(self, job_id: int) -> dict[str, Any]:
+        job = self.get(job_id)
+        if job["status"] == "queued":
+            self.db.update("jobs", job_id, {"status": "cancelled", "finished_at": now()})
+        elif job["status"] == "running":
+            self._cancel_requested.add(job_id)
+            proc = self._procs.get(job_id)
+            if proc:
+                _terminate(proc)
+            task = self._running.get(job_id)
+            if task and job["type"] != "train":
+                task.cancel()
+        return self.get(job_id)
+
+    def retry(self, job_id: int) -> dict[str, Any]:
+        job = self.get(job_id)
+        if job["status"] in ("queued", "running"):
+            raise registry.Invalid("Job is still active")
+        return self.submit(job["type"], job["config"], job["model_id"])
+
+    def delete(self, job_id: int) -> None:
+        job = self.get(job_id)
+        if job["status"] in ("queued", "running"):
+            raise registry.Invalid("Cancel the job before deleting it")
+        job_dir = self.job_dir(job_id)
+        in_use = self.db.one(
+            "SELECT id FROM versions WHERE backend = 'hf' AND ref LIKE ?", [str(job_dir) + "%"]
+        )
+        if in_use:
+            raise registry.Invalid("A model version is served from this job's files - delete that version first")
+        shutil.rmtree(job_dir, ignore_errors=True)
+        self.db.execute("DELETE FROM jobs WHERE id = ?", [job_id])
+
+    # -- scheduling --------------------------------------------------------
+    async def _loop(self) -> None:
+        while True:
+            try:
+                self._schedule()
+            except Exception:  # noqa: BLE001
+                log.exception("job scheduler error")
+            try:
+                await asyncio.wait_for(self._wake.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                pass
+            self._wake.clear()
+
+    def _schedule(self) -> None:
+        train_busy = any(t == "train" for t in self._types.values())
+        misc_busy = sum(1 for t in self._types.values() if t != "train")
+        for job in self.db.all("SELECT * FROM jobs WHERE status = 'queued' ORDER BY id"):
+            if job["id"] in self._running:
+                continue
+            if job["type"] == "train":
+                if train_busy:
+                    continue
+                train_busy = True
+            else:
+                if misc_busy >= max(1, self.settings.eval_concurrency):
+                    continue
+                misc_busy += 1
+            self._types[job["id"]] = job["type"]
+            self._running[job["id"]] = asyncio.create_task(self._run(job), name=f"myllm-job-{job['id']}")
+
+    async def _run(self, job: dict[str, Any]) -> None:
+        job_id = job["id"]
+        self.db.update("jobs", job_id, {"status": "running", "started_at": now(), "error": None, "progress": 0})
+        handler = {"train": self._run_train, "eval": self._run_eval, "import": self._run_import}.get(job["type"])
+        try:
+            if handler is None:
+                raise JobError(f"Unknown job type {job['type']}")
+            result = await handler(job)
+            if job_id in self._cancel_requested:
+                raise asyncio.CancelledError
+            self.db.update("jobs", job_id, {"status": "succeeded", "progress": 1.0, "result": result or {},
+                                            "finished_at": now()})
+        except asyncio.CancelledError:
+            self.db.update("jobs", job_id, {"status": "cancelled", "finished_at": now()})
+        except Exception as exc:  # noqa: BLE001
+            log.warning("job %s failed: %s", job_id, exc)
+            self.db.update("jobs", job_id, {"status": "failed", "error": str(exc), "finished_at": now()})
+        finally:
+            self._running.pop(job_id, None)
+            self._types.pop(job_id, None)
+            self._procs.pop(job_id, None)
+            self._cancel_requested.discard(job_id)
+            self._wake.set()
+
+    # -- training ----------------------------------------------------------
+    async def _run_train(self, job: dict[str, Any]) -> dict[str, Any]:
+        cfg = job["config"]
+        model = registry.get_model(self.db, job["model_id"])
+        dataset = ds.get(self.db, cfg["dataset_id"])
+        job_dir = self.job_dir(job["id"])
+        if job_dir.exists():
+            shutil.rmtree(job_dir)
+        job_dir.mkdir(parents=True)
+        output_dir = job_dir / "output"
+        config_path = job_dir / "config.json"
+        config_path.write_text(json.dumps(train_script_config(cfg, dataset["path"], str(output_dir)), indent=2))
+
+        env = {**os.environ, "PYTHONUNBUFFERED": "1", "TOKENIZERS_PARALLELISM": "false"}
+        proc = await asyncio.create_subprocess_exec(
+            self.settings.python_executable, "-u", str(TRAIN_SCRIPT), "--config", str(config_path),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, cwd=str(job_dir), env=env,
+            limit=1024 * 1024, start_new_session=True,
+        )
+        self._procs[job["id"]] = proc
+        metrics: dict[str, Any] = {"history": [], "val": []}
+        last_error = None
+        done: dict[str, Any] | None = None
+        last_flush = 0.0
+        with open(job_dir / "train.log", "ab") as log_file:
+            assert proc.stdout is not None
+            async for raw in proc.stdout:
+                log_file.write(raw)
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith(EVENT_PREFIX):
+                    continue
+                try:
+                    event = json.loads(line[len(EVENT_PREFIX):])
+                except json.JSONDecodeError:
+                    continue
+                kind = event.get("event")
+                update: dict[str, Any] = {}
+                if kind == "start":
+                    metrics.update({k: event.get(k) for k in ("total_steps", "train_examples", "val_examples",
+                                                              "trainable_params", "total_params", "device")})
+                    metrics["stage"] = "training"
+                elif kind == "status":
+                    metrics["stage"] = event.get("stage")
+                elif kind == "progress":
+                    metrics["history"].append({k: event[k] for k in ("step", "loss", "lr", "epoch") if k in event})
+                    metrics["history"] = metrics["history"][-MAX_HISTORY:]
+                    metrics["loss"] = event.get("loss")
+                    metrics["eta_seconds"] = event.get("eta_seconds")
+                    if event.get("total_steps"):
+                        update["progress"] = round(0.95 * event["step"] / event["total_steps"], 4)
+                elif kind == "eval":
+                    metrics["val"].append({"epoch": event.get("epoch"), "val_loss": event.get("val_loss")})
+                    metrics["val_loss"] = event.get("val_loss")
+                elif kind == "error":
+                    last_error = event.get("message")
+                elif kind == "done":
+                    done = event
+                if time.monotonic() - last_flush > 1.0 or kind in ("start", "eval", "done", "status"):
+                    update["metrics"] = metrics
+                    last_flush = time.monotonic()
+                if update:
+                    self.db.update("jobs", job["id"], update)
+        rc = await proc.wait()
+        self.db.update("jobs", job["id"], {"metrics": metrics})
+        if job["id"] in self._cancel_requested:
+            raise asyncio.CancelledError
+        if rc != 0 or done is None:
+            raise JobError(last_error or f"Trainer exited with code {rc} - see the job log")
+
+        merged = done.get("merged_dir")
+        if not merged:
+            raise JobError("Training finished but produced no merged model")
+        metrics["stage"] = "registering"
+        self.db.update("jobs", job["id"], {"metrics": metrics, "progress": 0.97})
+        source = {"type": "fine-tune", "job_id": job["id"], "base_model": cfg["base_model"],
+                  "dataset_id": dataset["id"], "dataset": dataset["name"], "method": cfg.get("method", "lora"),
+                  "metrics": done.get("metrics", {})}
+        version, warning = await register_model_dir(
+            self.platform, model, Path(merged), cfg.get("target", "ollama"),
+            system_prompt=cfg.get("system_prompt"), params=cfg.get("params"),
+            notes=cfg.get("notes") or f"Fine-tuned from {cfg['base_model']} on '{dataset['name']}'",
+            source=source, promote=bool(cfg.get("auto_promote")) and not cfg.get("eval_dataset_id"),
+        )
+        result: dict[str, Any] = {"version_id": version["id"], "version": version["number"],
+                                  "backend": version["backend"], "ref": version["ref"],
+                                  "metrics": done.get("metrics", {})}
+        if warning:
+            result["warning"] = warning
+        if cfg.get("eval_dataset_id"):
+            result["eval_job_id"] = self._queue_followup_eval(model, version, cfg)["id"]
+        return result
+
+    def _queue_followup_eval(self, model, version, cfg) -> dict[str, Any]:
+        specs = [f"{model['name']}@{version['number']}"]
+        baseline = None
+        if model.get("prod_version_id"):
+            prod = registry.get_version(self.db, model["prod_version_id"])
+            if prod["id"] != version["id"]:
+                baseline = prod
+                specs.append(f"{model['name']}@{prod['number']}")
+        eval_cfg: dict[str, Any] = {"dataset_id": cfg["eval_dataset_id"], "models": specs,
+                                    "judge_model": cfg.get("judge_model") or None,
+                                    "params": {"temperature": 0}}
+        if cfg.get("auto_promote"):
+            eval_cfg["promote"] = {"model_id": model["id"], "candidate_version_id": version["id"],
+                                   "candidate": specs[0], "baseline": specs[1] if baseline else None}
+        return self.submit("eval", eval_cfg, model["id"])
+
+    # -- evaluation --------------------------------------------------------
+    async def _run_eval(self, job: dict[str, Any]) -> dict[str, Any]:
+        cfg = job["config"]
+        dataset = ds.get(self.db, cfg["dataset_id"])
+        rows = ds.read_rows(dataset)
+        if cfg.get("max_items"):
+            rows = rows[: int(cfg["max_items"])]
+        specs: list[str] = list(dict.fromkeys(cfg.get("models") or []))
+        if not specs:
+            raise JobError("No models to evaluate")
+        for spec in specs + ([cfg["judge_model"]] if cfg.get("judge_model") else []):
+            registry.resolve(self.db, spec)  # validate before spending time
+        params = cfg.get("params") or {"temperature": 0}
+        job_dir = self.job_dir(job["id"])
+        job_dir.mkdir(parents=True, exist_ok=True)
+        total = len(rows) * len(specs)
+        completed = 0
+        semaphore = asyncio.Semaphore(4)
+        all_items: dict[str, list[dict[str, Any]]] = {s: [] for s in specs}
+
+        async def run_one(spec: str, index: int, row: dict[str, Any]) -> dict[str, Any]:
+            nonlocal completed
+            async with semaphore:
+                item: dict[str, Any] = {"model": spec, "index": index}
+                started = time.perf_counter()
+                try:
+                    result = await chat_once(self.platform, spec, row["messages"], params)
+                    item["output"] = result.content
+                    item["latency_ms"] = int((time.perf_counter() - started) * 1000)
+                    item["completion_tokens"] = result.completion_tokens
+                    judge_score = None
+                    if cfg.get("judge_model"):
+                        question = "\n".join(f"{m['role']}: {m['content']}" for m in row["messages"])
+                        verdict = await chat_once(
+                            self.platform, cfg["judge_model"],
+                            evals.judge_messages(question, result.content, row.get("expected")),
+                            {"temperature": 0, "max_tokens": 8},
+                        )
+                        judge_score = evals.parse_judge_score(verdict.content)
+                    item.update(evals.score_item(result.content, row, judge_score))
+                except Exception as exc:  # noqa: BLE001
+                    item.update({"error": str(exc), "score": 0.0})
+                completed += 1
+                if completed % 5 == 0 or completed == total:
+                    self.db.update("jobs", job["id"], {"progress": round(completed / total, 4)})
+                return item
+
+        tasks = [run_one(spec, i, row) for spec in specs for i, row in enumerate(rows)]
+        for item in await asyncio.gather(*tasks):
+            all_items[item["model"]].append(item)
+        with open(job_dir / "results.jsonl", "w", encoding="utf-8") as fh:
+            for spec in specs:
+                for item in sorted(all_items[spec], key=lambda x: x["index"]):
+                    row = rows[item["index"]]
+                    fh.write(json.dumps({**item, "prompt": row["messages"], "expected": row.get("expected")},
+                                        ensure_ascii=False) + "\n")
+        summaries = {spec: evals.summarize(all_items[spec]) for spec in specs}
+        result: dict[str, Any] = {"dataset": dataset["name"], "items": len(rows), "models": summaries}
+        failed = [s for s, summary in summaries.items() if summary["errors"] == summary["items"]]
+        if failed and len(failed) == len(specs):
+            first_error = next(i["error"] for i in all_items[specs[0]] if i.get("error"))
+            raise JobError(f"Every request failed, e.g.: {first_error}")
+        promote = cfg.get("promote")
+        if promote:
+            result["promotion"] = self._maybe_promote(promote, summaries)
+        return result
+
+    def _maybe_promote(self, promote: dict[str, Any], summaries: dict[str, Any]) -> dict[str, Any]:
+        candidate = summaries.get(promote["candidate"], {})
+        baseline = summaries.get(promote["baseline"]) if promote.get("baseline") else None
+        cand_score = candidate.get("score", 0.0)
+        base_score = baseline.get("score", 0.0) if baseline else None
+        if base_score is None or cand_score >= base_score:
+            registry.promote_version(self.db, promote["model_id"], promote["candidate_version_id"])
+            return {"promoted": True, "candidate_score": cand_score, "baseline_score": base_score}
+        return {"promoted": False, "candidate_score": cand_score, "baseline_score": base_score,
+                "reason": "candidate scored lower than the current production version"}
+
+    # -- import ------------------------------------------------------------
+    async def _run_import(self, job: dict[str, Any]) -> dict[str, Any]:
+        cfg = job["config"]
+        model = registry.get_model(self.db, job["model_id"])
+        upload = Path(cfg["upload_path"])
+        if not upload.exists():
+            raise JobError("Uploaded file is gone")
+        number = registry.next_version_number(self.db, model["id"])
+        dest = self.settings.models_dir / model["name"] / f"v{number}"
+        if dest.exists():
+            shutil.rmtree(dest)
+        dest.mkdir(parents=True)
+        original_name = Path(cfg.get("filename") or upload.name).name
+        name = original_name.lower()
+        if name.endswith(".gguf"):
+            target_path = dest / original_name
+            shutil.move(str(upload), target_path)
+            model_dir = target_path
+            target = "ollama"
+        else:
+            await asyncio.to_thread(safe_extract, upload, dest)
+            upload.unlink(missing_ok=True)
+            model_dir = find_model_dir(dest)
+            if model_dir is None:
+                raise JobError("No model found in the archive (expected a folder with config.json + "
+                               "*.safetensors, or a .gguf file)")
+            target = "ollama" if model_dir.suffix == ".gguf" else cfg.get("target", "ollama")
+        self.db.update("jobs", job["id"], {"progress": 0.5})
+        meta = {}
+        meta_file = (model_dir if model_dir.is_dir() else model_dir.parent) / "myllm_meta.json"
+        if meta_file.exists():
+            try:
+                meta = json.loads(meta_file.read_text())
+            except json.JSONDecodeError:
+                meta = {}
+        source = {"type": "import", "file": original_name, "base_model": meta.get("base_model"),
+                  "metrics": meta.get("metrics")}
+        version, warning = await register_model_dir(
+            self.platform, model, model_dir, target, system_prompt=cfg.get("system_prompt"),
+            params=cfg.get("params"), notes=cfg.get("notes") or f"Imported from {original_name}", source=source,
+            promote=bool(cfg.get("promote")), number=number,
+        )
+        result = {"version_id": version["id"], "version": version["number"], "backend": version["backend"],
+                  "ref": version["ref"]}
+        if warning:
+            result["warning"] = warning
+        return result
+
+
+async def register_model_dir(
+    platform: Platform,
+    model: dict[str, Any],
+    path: Path,
+    target: str,
+    *,
+    system_prompt: str | None,
+    params: dict[str, Any] | None,
+    notes: str,
+    source: dict[str, Any],
+    promote: bool,
+    number: int | None = None,
+) -> tuple[dict[str, Any], str | None]:
+    """Make a model directory (or .gguf) servable and register it as a new version."""
+    number = number or registry.next_version_number(platform.db, model["id"])
+    warning = None
+    if system_prompt is None:
+        prod = model.get("prod_version_id")
+        system_prompt = registry.get_version(platform.db, prod)["system_prompt"] if prod else ""
+    if target == "ollama":
+        name = ollama_model_name(model["name"], number)
+        try:
+            await platform.ollama.import_directory(name, path)
+            backend, ref = "ollama", name
+        except BackendError as exc:
+            if path.is_dir() and hf_available() and "hf" in platform.backends:
+                backend, ref = "hf", str(path)
+                warning = f"Ollama import failed ({exc}); serving with the 'hf' backend instead."
+            else:
+                raise JobError(f"Ollama import failed: {exc}") from exc
+    elif target == "hf":
+        if not path.is_dir():
+            raise JobError("The 'hf' backend needs a Hugging Face model folder, not a .gguf file")
+        backend, ref = "hf", str(path)
+    else:
+        raise JobError(f"Unknown deployment target '{target}'")
+    version = registry.create_version(
+        platform.db, model["id"], backend=backend, ref=ref, system_prompt=system_prompt or "",
+        params=params, notes=notes, source=source, number=number, promote=promote,
+    )
+    return version, warning
+
+
+def safe_extract(archive: Path, dest: Path) -> None:
+    dest = dest.resolve()
+    name = archive.name.lower()
+    if name.endswith(".zip"):
+        with zipfile.ZipFile(archive) as zf:
+            for member in zf.namelist():
+                target = (dest / member).resolve()
+                if not str(target).startswith(str(dest) + os.sep) and target != dest:
+                    raise JobError(f"Unsafe path in archive: {member}")
+            zf.extractall(dest)
+        return
+    if not (name.endswith(".tar.gz") or name.endswith(".tgz") or name.endswith(".tar")):
+        raise JobError("Unsupported file type. Upload .gguf, .zip, .tar.gz or .tar")
+    with tarfile.open(archive) as tf:
+        for member in tf.getmembers():
+            target = (dest / member.name).resolve()
+            if not str(target).startswith(str(dest) + os.sep) and target != dest:
+                raise JobError(f"Unsafe path in archive: {member.name}")
+            if member.issym() or member.islnk() or member.isdev():
+                raise JobError(f"Links/devices are not allowed in archives: {member.name}")
+        try:
+            tf.extractall(dest, filter="data")
+        except TypeError:  # Python without extraction filters
+            tf.extractall(dest)
+
+
+def find_model_dir(root: Path) -> Path | None:
+    """Prefer a 'merged' folder, then any folder with config.json + weights, then a .gguf file."""
+    candidates = []
+    for config in root.rglob("config.json"):
+        folder = config.parent
+        if any(folder.glob("*.safetensors")) or any(folder.glob("*.bin")):
+            candidates.append(folder)
+    if candidates:
+        candidates.sort(key=lambda p: (p.name != "merged", len(p.parts)))
+        return candidates[0]
+    ggufs = sorted(root.rglob("*.gguf"))
+    return ggufs[0] if ggufs else None
+
+
+def _terminate(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, AttributeError):
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            pass

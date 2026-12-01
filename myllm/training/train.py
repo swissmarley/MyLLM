@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+"""MyLLM fine-tuning script (LoRA / QLoRA / full fine-tune of any Hugging Face causal LM).
+
+This file is intentionally standalone - it imports nothing from the ``myllm`` package - so the very same
+script runs inside the platform *and* on any remote GPU (Colab, Kaggle, a rented cloud GPU, ...).
+
+    pip install torch transformers peft accelerate safetensors   # + bitsandbytes for QLoRA
+    python train.py --config config.json [--archive]
+
+config.json keys (only the first three are required):
+    base_model    Hugging Face id (e.g. "Qwen/Qwen2.5-0.5B-Instruct") or a local directory
+    dataset_path  JSONL file, one {"messages": [...]} object per line
+    output_dir    where adapter/ merged/ metrics.json are written
+    method        "lora" (default) | "qlora" | "full"
+    epochs, learning_rate, batch_size, grad_accum, max_seq_len, lora_r, lora_alpha, lora_dropout,
+    lora_target_modules, warmup_ratio, weight_decay, val_split, seed, max_steps, gradient_checkpointing,
+    train_on_prompt, merge, precision ("auto" | "bf16" | "fp16" | "fp32"), logging_steps, max_grad_norm
+
+Progress is printed as lines starting with "@@MYLLM " followed by JSON, and also appended to
+<output_dir>/progress.jsonl. With --archive every output (merged model, adapter, metrics, logs, config)
+is packed into <output_dir>/../myllm-artifacts.tar.gz so you can download it before a rented GPU is shut down.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import random
+import re
+import shutil
+import sys
+import tarfile
+import time
+import traceback
+from pathlib import Path
+
+EVENT_PREFIX = "@@MYLLM "
+DEFAULTS = {
+    "method": "lora",
+    "epochs": 3,
+    "learning_rate": 2e-4,
+    "batch_size": 4,
+    "grad_accum": 4,
+    "max_seq_len": 1024,
+    "lora_r": 16,
+    "lora_alpha": 32,
+    "lora_dropout": 0.05,
+    "lora_target_modules": "all-linear",
+    "warmup_ratio": 0.03,
+    "weight_decay": 0.0,
+    "val_split": 0.05,
+    "seed": 42,
+    "max_steps": None,
+    "gradient_checkpointing": True,
+    "train_on_prompt": False,
+    "merge": True,
+    "precision": "auto",
+    "logging_steps": 1,
+    "max_grad_norm": 1.0,
+}
+
+# Used only when the base model has no chat template (typical for raw pre-trained checkpoints).
+DEFAULT_CHAT_TEMPLATE = (
+    "{% for message in messages %}"
+    "{{ '<|im_start|>' + message['role'] + '\n' + message['content'] }}"
+    "{% if message['role'] == 'assistant' %}{{ eos_token }}{% endif %}"
+    "{{ '<|im_end|>\n' }}"
+    "{% endfor %}"
+    "{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}"
+)
+
+_progress_file: Path | None = None
+
+
+def emit(event: str, **data) -> None:
+    payload = {"event": event, "time": round(time.time(), 3), **data}
+    line = json.dumps(payload, default=str)
+    print(EVENT_PREFIX + line, flush=True)
+    if _progress_file is not None:
+        with open(_progress_file, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+
+
+def log(message: str) -> None:
+    print(message, flush=True)
+
+
+# ---------------------------------------------------------------------------- data
+
+def load_rows(path: str) -> list[list[dict]]:
+    rows = []
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            if line.strip():
+                rows.append(json.loads(line)["messages"])
+    if not rows:
+        raise ValueError(f"Dataset {path} is empty")
+    return rows
+
+
+def render(tokenizer, messages, add_generation_prompt: bool) -> str:
+    return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=add_generation_prompt)
+
+
+def build_example(tokenizer, messages, max_len: int, train_on_prompt: bool):
+    """Tokenise one conversation. Only assistant turns contribute to the loss (unless train_on_prompt)."""
+    text = render(tokenizer, messages, add_generation_prompt=False)
+    use_offsets = bool(getattr(tokenizer, "is_fast", False)) and not train_on_prompt
+    enc = tokenizer(text, add_special_tokens=False, truncation=True, max_length=max_len,
+                    return_offsets_mapping=use_offsets)
+    ids = list(enc["input_ids"])
+    labels = list(ids)
+    if use_offsets:
+        spans = []
+        try:
+            for i, message in enumerate(messages):
+                if message["role"] != "assistant":
+                    continue
+                prefix = render(tokenizer, messages[:i], add_generation_prompt=True)
+                upto = render(tokenizer, messages[: i + 1], add_generation_prompt=False)
+                if not (text.startswith(prefix) and text.startswith(upto)):
+                    raise ValueError("chat template is not prefix-consistent")
+                spans.append((len(prefix), len(upto)))
+        except Exception:  # noqa: BLE001 - fall back to training on the whole sequence
+            spans = []
+        if spans:
+            labels = [
+                tok if any(start <= s < end for start, end in spans) else -100
+                for tok, (s, _e) in zip(ids, enc["offset_mapping"])
+            ]
+    if all(label == -100 for label in labels):
+        return None
+    return {"input_ids": ids, "labels": labels}
+
+
+def batches(examples, batch_size: int, pad_id: int, shuffle: bool, rng: random.Random):
+    import torch
+
+    order = list(range(len(examples)))
+    if shuffle:
+        rng.shuffle(order)
+    for start in range(0, len(order), batch_size):
+        chunk = [examples[i] for i in order[start:start + batch_size]]
+        width = max(len(e["input_ids"]) for e in chunk)
+        input_ids, labels, mask = [], [], []
+        for e in chunk:
+            pad = width - len(e["input_ids"])
+            input_ids.append(e["input_ids"] + [pad_id] * pad)
+            labels.append(e["labels"] + [-100] * pad)
+            mask.append([1] * len(e["input_ids"]) + [0] * pad)
+        yield {
+            "input_ids": torch.tensor(input_ids, dtype=torch.long),
+            "labels": torch.tensor(labels, dtype=torch.long),
+            "attention_mask": torch.tensor(mask, dtype=torch.long),
+        }
+
+
+# ---------------------------------------------------------------------------- training
+
+def dtype_kwarg(dtype) -> dict:
+    """transformers >= 4.56 renamed ``torch_dtype`` to ``dtype``."""
+    import transformers
+
+    major, minor = (int(x) for x in re.findall(r"\d+", transformers.__version__)[:2])
+    return {"dtype": dtype} if (major, minor) >= (4, 56) else {"torch_dtype": dtype}
+
+
+def pick_precision(torch, requested: str):
+    if requested == "fp32":
+        return torch.float32
+    if requested == "bf16":
+        return torch.bfloat16
+    if requested == "fp16":
+        return torch.float16
+    if torch.cuda.is_available():
+        return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    return torch.float32
+
+
+def evaluate(model, examples, cfg, pad_id, device, dtype, torch):
+    model.eval()
+    total, count = 0.0, 0
+    with torch.no_grad():
+        for batch in batches(examples, cfg["batch_size"], pad_id, False, random.Random(0)):
+            batch = {k: v.to(device) for k, v in batch.items()}
+            with torch.autocast(device_type=device.type, dtype=dtype, enabled=device.type == "cuda" and dtype != torch.float32):
+                loss = model(**batch).loss
+            total += float(loss.detach()) * batch["input_ids"].shape[0]
+            count += batch["input_ids"].shape[0]
+    model.train()
+    return total / max(count, 1)
+
+
+def train(cfg: dict) -> dict:
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer, get_cosine_schedule_with_warmup
+
+    random.seed(cfg["seed"])
+    torch.manual_seed(cfg["seed"])
+    output_dir = Path(cfg["output_dir"])
+    output_dir.mkdir(parents=True, exist_ok=True)
+    method = cfg["method"]
+    if method not in ("lora", "qlora", "full"):
+        raise ValueError("method must be lora, qlora or full")
+
+    if torch.cuda.is_available():
+        device = torch.device("cuda")
+        log(f"GPU: {torch.cuda.get_device_name(0)}")
+    elif getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+        device = torch.device("mps")
+        log("Using Apple Silicon (MPS)")
+    else:
+        device = torch.device("cpu")
+        log("No GPU found - training on CPU (fine for tiny models, slow for anything else)")
+    dtype = pick_precision(torch, cfg["precision"]) if device.type == "cuda" else torch.float32
+    if method == "qlora" and device.type != "cuda":
+        raise RuntimeError("QLoRA (4-bit) needs an NVIDIA GPU. Use method 'lora' instead.")
+
+    emit("status", stage="loading_tokenizer")
+    tokenizer = AutoTokenizer.from_pretrained(cfg["base_model"])
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    if not getattr(tokenizer, "chat_template", None):
+        log("Base model has no chat template - using a ChatML-style default")
+        tokenizer.chat_template = DEFAULT_CHAT_TEMPLATE
+
+    emit("status", stage="tokenizing")
+    rows = load_rows(cfg["dataset_path"])
+    examples = []
+    for messages in rows:
+        ex = build_example(tokenizer, messages, cfg["max_seq_len"], cfg["train_on_prompt"])
+        if ex:
+            examples.append(ex)
+    if not examples:
+        raise ValueError("No usable training examples after tokenisation")
+    rng = random.Random(cfg["seed"])
+    rng.shuffle(examples)
+    n_val = int(len(examples) * cfg["val_split"]) if len(examples) >= 20 else 0
+    val_examples, train_examples = examples[:n_val], examples[n_val:]
+    log(f"{len(train_examples)} training / {len(val_examples)} validation examples")
+
+    emit("status", stage="loading_model")
+    model_kwargs: dict = {}
+    if method == "qlora":
+        from transformers import BitsAndBytesConfig
+
+        model_kwargs["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=dtype,
+        )
+        model_kwargs["device_map"] = {"": 0}
+    else:
+        model_kwargs.update(dtype_kwarg(dtype if method != "full" or device.type == "cuda" else torch.float32))
+    model = AutoModelForCausalLM.from_pretrained(cfg["base_model"], **model_kwargs)
+    if method != "qlora":
+        model.to(device)
+    model.config.use_cache = False
+
+    if method == "qlora":
+        from peft import prepare_model_for_kbit_training
+
+        model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=cfg["gradient_checkpointing"])
+    elif cfg["gradient_checkpointing"] and device.type == "cuda":
+        model.gradient_checkpointing_enable()
+        if method == "lora":
+            model.enable_input_require_grads()
+
+    if method in ("lora", "qlora"):
+        from peft import LoraConfig, get_peft_model
+
+        target = cfg["lora_target_modules"]
+        lora_cfg = LoraConfig(
+            r=int(cfg["lora_r"]), lora_alpha=int(cfg["lora_alpha"]), lora_dropout=float(cfg["lora_dropout"]),
+            target_modules=target if target == "all-linear" else list(target), task_type="CAUSAL_LM",
+        )
+        model = get_peft_model(model, lora_cfg)
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    total_params = sum(p.numel() for p in model.parameters())
+    log(f"Trainable parameters: {trainable:,} / {total_params:,} ({100 * trainable / total_params:.2f}%)")
+
+    steps_per_epoch = math.ceil(math.ceil(len(train_examples) / cfg["batch_size"]) / cfg["grad_accum"])
+    total_steps = int(cfg["max_steps"]) if cfg.get("max_steps") else max(1, int(steps_per_epoch * cfg["epochs"]))
+    params = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(params, lr=float(cfg["learning_rate"]), weight_decay=float(cfg["weight_decay"]))
+    scheduler = get_cosine_schedule_with_warmup(optimizer, int(total_steps * cfg["warmup_ratio"]), total_steps)
+    use_amp = device.type == "cuda" and dtype in (torch.float16, torch.bfloat16)
+    scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda" and dtype == torch.float16)
+
+    emit("start", total_steps=total_steps, train_examples=len(train_examples), val_examples=len(val_examples),
+         trainable_params=trainable, total_params=total_params, device=str(device))
+    model.train()
+    state = {"step": 0, "running": 0.0, "running_n": 0}
+    history: list[dict] = []
+    started = time.time()
+    epoch = 0
+    best_val = None
+
+    def optimizer_step() -> None:
+        scaler.unscale_(optimizer)
+        torch.nn.utils.clip_grad_norm_(params, cfg["max_grad_norm"])
+        scaler.step(optimizer)
+        scaler.update()
+        scheduler.step()
+        optimizer.zero_grad(set_to_none=True)
+        state["step"] += 1
+        step = state["step"]
+        if step % cfg["logging_steps"] == 0 or step == total_steps:
+            elapsed = time.time() - started
+            point = {
+                "step": step, "total_steps": total_steps, "epoch": epoch,
+                "loss": round(state["running"] / max(state["running_n"], 1), 5), "lr": scheduler.get_last_lr()[0],
+                "eta_seconds": round(elapsed / step * (total_steps - step), 1),
+            }
+            history.append(point)
+            emit("progress", **point)
+            state["running"], state["running_n"] = 0.0, 0
+
+    while state["step"] < total_steps:
+        epoch += 1
+        pending = 0  # micro-batches accumulated since the last optimizer step
+        for batch in batches(train_examples, cfg["batch_size"], tokenizer.pad_token_id, True, rng):
+            batch = {k: v.to(device) for k, v in batch.items()}
+            with torch.autocast(device_type=device.type, dtype=dtype, enabled=use_amp):
+                loss = model(**batch).loss / cfg["grad_accum"]
+            scaler.scale(loss).backward()
+            state["running"] += float(loss.detach()) * cfg["grad_accum"]
+            state["running_n"] += 1
+            pending += 1
+            if pending == cfg["grad_accum"]:
+                optimizer_step()
+                pending = 0
+                if state["step"] >= total_steps:
+                    break
+        if pending and state["step"] < total_steps:  # flush the tail of the epoch
+            optimizer_step()
+        if val_examples:
+            val_loss = evaluate(model, val_examples, cfg, tokenizer.pad_token_id, device, dtype, torch)
+            best_val = val_loss if best_val is None else min(best_val, val_loss)
+            emit("eval", epoch=epoch, step=state["step"], val_loss=round(val_loss, 5))
+    step = state["step"]
+
+    emit("status", stage="saving")
+    metrics = {
+        "final_loss": history[-1]["loss"] if history else None,
+        "best_val_loss": round(best_val, 5) if best_val is not None else None,
+        "steps": step,
+        "epochs_run": epoch,
+        "train_seconds": round(time.time() - started, 1),
+        "train_examples": len(train_examples),
+        "trainable_params": trainable,
+    }
+    merged_dir = output_dir / "merged"
+    adapter_dir = output_dir / "adapter"
+    if method == "full":
+        model.config.use_cache = True
+        model.save_pretrained(merged_dir, safe_serialization=True)
+        tokenizer.save_pretrained(merged_dir)
+    else:
+        model.save_pretrained(adapter_dir)
+        tokenizer.save_pretrained(adapter_dir)
+        if cfg["merge"]:
+            emit("status", stage="merging")
+            del model, optimizer
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            from peft import PeftModel
+
+            save_dtype = torch.float16 if device.type == "cuda" else torch.float32
+            base = AutoModelForCausalLM.from_pretrained(cfg["base_model"], **dtype_kwarg(save_dtype))
+            merged = PeftModel.from_pretrained(base, str(adapter_dir)).merge_and_unload()
+            merged.config.use_cache = True
+            merged.save_pretrained(merged_dir, safe_serialization=True)
+            tokenizer.save_pretrained(merged_dir)
+    (output_dir / "metrics.json").write_text(json.dumps({"metrics": metrics, "history": history}, indent=2))
+    meta = {"base_model": cfg["base_model"], "method": method, "config": cfg, "metrics": metrics}
+    target = merged_dir if merged_dir.exists() else adapter_dir
+    (target / "myllm_meta.json").write_text(json.dumps(meta, indent=2, default=str))
+    return {"metrics": metrics, "merged_dir": str(merged_dir) if merged_dir.exists() else None,
+            "adapter_dir": str(adapter_dir) if adapter_dir.exists() else None}
+
+
+def make_archive(output_dir: Path, extra: list[Path]) -> Path:
+    archive = output_dir.parent / "myllm-artifacts.tar.gz"
+    with tarfile.open(archive, "w:gz") as tar:
+        tar.add(output_dir, arcname="output")
+        for path in extra:
+            if path.exists():
+                tar.add(path, arcname=path.name)
+    return archive
+
+
+def main(argv: list[str] | None = None) -> int:
+    global _progress_file
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--archive", action="store_true", help="pack all outputs into myllm-artifacts.tar.gz")
+    args = parser.parse_args(argv)
+
+    config_path = Path(args.config).resolve()
+    user_cfg = json.loads(config_path.read_text())
+    cfg = {**DEFAULTS, **{k: v for k, v in user_cfg.items() if v is not None}}
+    base_dir = config_path.parent
+    for key in ("dataset_path", "output_dir"):
+        if key not in cfg:
+            print(f"config is missing '{key}'", file=sys.stderr)
+            return 2
+        if not os.path.isabs(cfg[key]):
+            cfg[key] = str((base_dir / cfg[key]).resolve())
+    if "base_model" not in cfg:
+        print("config is missing 'base_model'", file=sys.stderr)
+        return 2
+    output_dir = Path(cfg["output_dir"])
+    output_dir.mkdir(parents=True, exist_ok=True)
+    _progress_file = output_dir / "progress.jsonl"
+    shutil.copy(config_path, output_dir / "train_config.json")
+
+    try:
+        result = train(cfg)
+    except Exception as exc:  # noqa: BLE001
+        traceback.print_exc()
+        emit("error", message=f"{type(exc).__name__}: {exc}")
+        if args.archive:
+            emit("archive", path=str(make_archive(output_dir, [base_dir / "train.log"])))
+        return 1
+    if args.archive:
+        archive = make_archive(output_dir, [base_dir / "train.log"])
+        emit("archive", path=str(archive), size_bytes=archive.stat().st_size)
+        log(f"\nAll artifacts packed into {archive} - download it before shutting the machine down.")
+    emit("done", **result)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

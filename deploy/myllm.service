@@ -1,0 +1,23 @@
+# systemd unit for a bare-metal install (no Docker).
+#   sudo cp deploy/myllm.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now myllm
+# Adjust User, WorkingDirectory and paths if you installed somewhere else.
+[Unit]
+Description=MyLLM - your own LLM platform
+After=network-online.target ollama.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=myllm
+WorkingDirectory=/opt/myllm
+Environment=MYLLM_DATA_DIR=/opt/myllm/data
+Environment=MYLLM_OLLAMA_URL=http://127.0.0.1:11434
+Environment=HF_HOME=/opt/myllm/data/hf-cache
+EnvironmentFile=-/opt/myllm/.env
+ExecStart=/opt/myllm/.venv/bin/myllm serve
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

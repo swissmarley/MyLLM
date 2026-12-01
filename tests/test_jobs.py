@@ -1,0 +1,274 @@
+import importlib.util
+import io
+import json
+import subprocess
+import sys
+import tarfile
+import time
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from conftest import make_model, wait_for_job
+from myllm.services import evals
+
+HAS_TORCH = all(importlib.util.find_spec(m) for m in ("torch", "transformers", "peft", "tokenizers"))
+needs_torch = pytest.mark.skipif(not HAS_TORCH, reason="needs torch, transformers, peft")
+
+
+def jsonl(*rows):
+    return "\n".join(json.dumps(r) for r in rows)
+
+
+def upload(client, name, kind, text):
+    r = client.post("/api/datasets/text", json={"name": name, "kind": kind, "text": text})
+    assert r.status_code == 201, r.text
+    return r.json()["id"]
+
+
+# --------------------------------------------------------------------------- metrics
+
+def test_metrics():
+    assert evals.exact_match("Paris.", "paris") == 1.0
+    assert evals.contains("It is Paris, France", "paris") == 1.0
+    assert evals.token_f1("the cat sat", "the cat") == pytest.approx(0.8)
+    assert evals.token_f1("", "x") == 0.0
+    score, fails = evals.run_checks("Answer: 42", {"contains": ["42"], "not_contains": ["41"], "regex": r"\d+"})
+    assert score == 1.0 and fails == []
+    score, fails = evals.run_checks("nope", {"contains": ["42"], "max_chars": 2})
+    assert score == 0.0 and len(fails) == 2
+    assert evals.parse_judge_score("Score: 8/10") == 0.8
+    assert evals.parse_judge_score("none") is None
+    item = evals.score_item("paris", {"expected": "Paris", "checks": {"contains": ["paris"]}})
+    assert item["score"] == 1.0
+    assert evals.score_item("x", {"expected": "y"}, judge_score=0.5)["score"] == 0.5
+
+
+# --------------------------------------------------------------------------- evaluation jobs
+
+def test_eval_job_compares_versions(client):
+    model = make_model(client, "bot", ref="demo")
+    client.post(f"/api/models/{model['id']}/versions", json={"backend": "echo", "ref": "other"})
+    ds_id = upload(client, "qa", "eval", jsonl(
+        {"prompt": "paris", "expected": "[demo] paris"},
+        {"prompt": "rome", "expected": "[demo] rome", "checks": {"contains": ["demo"]}},
+        {"prompt": "berlin", "checks": {"not_contains": ["other"]}},
+    ))
+    r = client.post("/api/jobs/eval", json={"dataset_id": ds_id, "models": ["bot@1", "bot@2"]})
+    assert r.status_code == 201, r.text
+    job = wait_for_job(client, r.json()["id"])
+    assert job["status"] == "succeeded", job
+    summary = job["result"]["models"]
+    assert summary["bot@1"]["score"] == 1.0
+    assert summary["bot@2"]["score"] < summary["bot@1"]["score"]
+    assert summary["bot@1"]["items"] == 3
+    results = client.get(f"/api/jobs/{job['id']}/results?model=bot@2").json()
+    assert len(results) == 3 and results[2]["check_failures"]
+
+    # judge model path (echo judge never emits a number -> no judge score, falls back to references)
+    r = client.post("/api/jobs/eval", json={"dataset_id": ds_id, "models": ["bot@1"], "judge_model": "echo:judge",
+                                            "max_items": 1})
+    job = wait_for_job(client, r.json()["id"])
+    assert job["status"] == "succeeded" and job["result"]["items"] == 1
+
+
+def test_eval_validation(client):
+    make_model(client, "bot")
+    train_id = upload(client, "t", "train", jsonl({"prompt": "a", "completion": "b"}))
+    assert client.post("/api/jobs/eval", json={"dataset_id": train_id, "models": ["bot"]}).status_code == 400
+    eval_id = upload(client, "e", "eval", jsonl({"prompt": "a", "expected": "b"}))
+    assert client.post("/api/jobs/eval", json={"dataset_id": eval_id, "models": ["missing"]}).status_code == 404
+
+
+def test_promotion_rule(client):
+    runner = client.app.state.runner
+    model = make_model(client, "bot")
+    v2 = client.post(f"/api/models/{model['id']}/versions", json={"backend": "echo", "ref": "b"}).json()
+    promote = {"model_id": model["id"], "candidate_version_id": v2["id"], "candidate": "bot@2", "baseline": "bot@1"}
+    out = runner._maybe_promote(promote, {"bot@2": {"score": 0.4}, "bot@1": {"score": 0.5}})
+    assert out["promoted"] is False
+    out = runner._maybe_promote(promote, {"bot@2": {"score": 0.6}, "bot@1": {"score": 0.5}})
+    assert out["promoted"] is True
+    assert client.get(f"/api/models/{model['id']}").json()["prod_version_id"] == v2["id"]
+
+
+# --------------------------------------------------------------------------- imports
+
+def _tar(files: dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, data in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def test_import_archive_into_ollama(client, fake_ollama):
+    model = make_model(client, "bot", backend="ollama", ref="llama3.2:1b", system_prompt="keep me")
+    archive = _tar({
+        "output/merged/config.json": b"{}",
+        "output/merged/model.safetensors": b"weights",
+        "output/merged/tokenizer.json": b"{}",
+        "output/merged/myllm_meta.json": json.dumps({"base_model": "Qwen/x", "metrics": {"final_loss": 1.0}}).encode(),
+        "output/adapter/adapter_config.json": b"{}",
+        "train.log": b"log",
+    })
+    r = client.post(f"/api/models/{model['id']}/import", data={"target": "ollama", "promote": "true"},
+                    files={"file": ("myllm-artifacts.tar.gz", archive, "application/gzip")})
+    assert r.status_code == 202, r.text
+    job = wait_for_job(client, r.json()["id"])
+    assert job["status"] == "succeeded", job
+    assert job["result"]["ref"] == "myllm-bot:v2"
+    created = fake_ollama.created[-1]
+    assert created["model"] == "myllm-bot:v2"
+    assert set(created["files"]) == {"config.json", "model.safetensors", "tokenizer.json"}
+    detail = client.get(f"/api/models/{model['id']}").json()
+    assert detail["prod_version_id"] == job["result"]["version_id"]
+    assert detail["versions"][0]["system_prompt"] == "keep me"
+    assert detail["versions"][0]["source"]["base_model"] == "Qwen/x"
+    # the new version is servable right away
+    r = client.post("/v1/chat/completions", json={"model": "bot", "messages": [{"role": "user", "content": "hey"}]})
+    assert r.json()["choices"][0]["message"]["content"] == "ollama says: hey"
+    # deleting the version removes the Ollama model MyLLM created
+    client.delete(f"/api/versions/{job['result']['version_id']}")
+    assert "myllm-bot:v2" not in fake_ollama.models
+
+
+def test_import_gguf(client, fake_ollama):
+    model = make_model(client, "bot")
+    r = client.post(f"/api/models/{model['id']}/import",
+                    files={"file": ("model.Q4_K_M.gguf", b"GGUF....", "application/octet-stream")})
+    job = wait_for_job(client, r.json()["id"])
+    assert job["status"] == "succeeded", job
+    assert list(fake_ollama.created[-1]["files"]) == ["model.Q4_K_M.gguf"]
+
+
+def test_import_rejects_bad_archives(client):
+    model = make_model(client, "bot")
+    evil = _tar({"../../evil.txt": b"x"})
+    r = client.post(f"/api/models/{model['id']}/import", files={"file": ("x.tar.gz", evil, "application/gzip")})
+    job = wait_for_job(client, r.json()["id"])
+    assert job["status"] == "failed" and "Unsafe" in job["error"]
+    empty = _tar({"readme.txt": b"nothing"})
+    r = client.post(f"/api/models/{model['id']}/import", files={"file": ("y.tar.gz", empty, "application/gzip")})
+    assert wait_for_job(client, r.json()["id"])["status"] == "failed"
+    assert client.post(f"/api/models/{model['id']}/import",
+                       files={"file": ("x.exe", b"x", "application/octet-stream")}).status_code == 400
+
+
+# --------------------------------------------------------------------------- training (real, on a tiny model)
+
+@pytest.fixture(scope="session")
+def tiny_model(tmp_path_factory):
+    if not HAS_TORCH:
+        pytest.skip("needs torch")
+    from tiny_model import build_tiny_model
+
+    return build_tiny_model(tmp_path_factory.mktemp("tiny") / "model")
+
+
+TRAIN_ROWS = jsonl(*([
+    {"messages": [{"role": "user", "content": "hello how are you"}, {"role": "assistant", "content": "i am fine thank you"}]},
+    {"prompt": "what is the capital of france", "completion": "paris is the capital"},
+] * 10))
+
+
+def _train_body(model_id, dataset_id, base, **extra):
+    return {"model_id": model_id, "base_model": str(base), "dataset_id": dataset_id, "epochs": 1, "batch_size": 4,
+            "grad_accum": 1, "learning_rate": 0.005, "lora_r": 4, "lora_alpha": 8, "max_seq_len": 64, **extra}
+
+
+@pytest.mark.slow
+@needs_torch
+def test_finetune_deploys_to_ollama(client, fake_ollama, tiny_model):
+    model = make_model(client, "bot", backend="ollama", ref="llama3.2:1b")
+    ds_id = upload(client, "chat", "train", TRAIN_ROWS)
+    r = client.post("/api/jobs/train", json=_train_body(model["id"], ds_id, tiny_model, target="ollama"))
+    assert r.status_code == 201, r.text
+    job = wait_for_job(client, r.json()["id"], timeout=300)
+    assert job["status"] == "succeeded", (job, client.get(f"/api/jobs/{job['id']}/logs").text)
+    assert job["metrics"]["history"] and job["metrics"]["loss"] is not None
+    assert job["result"]["ref"] == "myllm-bot:v2" and job["result"]["backend"] == "ollama"
+    files = set(fake_ollama.created[-1]["files"])
+    assert {"config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json"} <= files
+    assert "myllm_meta.json" not in files
+    logs = client.get(f"/api/jobs/{job['id']}/logs").text
+    assert "Trainable parameters" in logs
+    # not auto-promoted: v1 stays in production
+    assert client.get(f"/api/models/{model['id']}").json()["prod_version_id"] == model["prod_version_id"]
+
+
+@pytest.mark.slow
+@needs_torch
+def test_finetune_hf_target_with_eval_and_autopromote(client, tiny_model):
+    model = make_model(client, "bot", ref="demo")  # echo backend baseline answers "[demo] <prompt>"
+    ds_id = upload(client, "chat", "train", TRAIN_ROWS)
+    eval_id = upload(client, "qa", "eval", jsonl({"prompt": "hello", "expected": "[demo] hello"}))
+    r = client.post("/api/jobs/train", json=_train_body(model["id"], ds_id, tiny_model, target="hf",
+                                                         eval_dataset_id=eval_id, auto_promote=True,
+                                                         system_prompt="tuned", params={"max_tokens": 5}))
+    job = wait_for_job(client, r.json()["id"], timeout=300)
+    assert job["status"] == "succeeded", (job, client.get(f"/api/jobs/{job['id']}/logs").text)
+    assert job["result"]["backend"] == "hf"
+    eval_job = wait_for_job(client, job["result"]["eval_job_id"], timeout=300)
+    assert eval_job["status"] == "succeeded", eval_job
+    # a random tiny model cannot beat the echo baseline -> not promoted
+    assert eval_job["result"]["promotion"]["promoted"] is False
+    # but the new version is directly servable through the OpenAI API
+    r = client.post("/v1/chat/completions", json={"model": "bot@2", "messages": [{"role": "user", "content": "hello"}]})
+    assert r.status_code == 200, r.text
+    assert r.json()["usage"]["completion_tokens"] <= 5
+    assert r.headers["x-myllm-model-version"] == "bot@v2"
+
+
+@pytest.mark.slow
+@needs_torch
+def test_cancel_training(client, tiny_model):
+    model = make_model(client, "bot")
+    ds_id = upload(client, "chat", "train", TRAIN_ROWS)
+    job_id = client.post("/api/jobs/train", json=_train_body(model["id"], ds_id, tiny_model, max_steps=100000)).json()["id"]
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        job = client.get(f"/api/jobs/{job_id}").json()
+        if job["status"] == "running" and (job["metrics"] or {}).get("history"):
+            break
+        time.sleep(0.2)
+    client.post(f"/api/jobs/{job_id}/cancel")
+    assert wait_for_job(client, job_id)["status"] == "cancelled"
+    retry = client.post(f"/api/jobs/{job_id}/retry").json()
+    client.post(f"/api/jobs/{retry['id']}/cancel")
+    wait_for_job(client, retry["id"])
+    assert client.delete(f"/api/jobs/{job_id}").status_code == 204
+
+
+@pytest.mark.slow
+@needs_torch
+def test_remote_bundle_roundtrip(client, fake_ollama, tiny_model, tmp_path):
+    """Download a bundle, run it like a remote GPU would, import the artifacts back."""
+    model = make_model(client, "bot")
+    ds_id = upload(client, "chat", "train", TRAIN_ROWS)
+    r = client.post("/api/jobs/train/bundle", json=_train_body(model["id"], ds_id, tiny_model))
+    assert r.status_code == 200 and r.headers["content-type"] == "application/zip"
+    work = tmp_path / "remote"
+    with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
+        assert {"train.py", "config.json", "dataset.jsonl", "run.sh", "README.txt", "requirements.txt"} <= set(zf.namelist())
+        zf.extractall(work)
+    cfg = json.loads((work / "config.json").read_text())
+    assert cfg["dataset_path"] == "dataset.jsonl" and cfg["output_dir"] == "output"
+    proc = subprocess.run([sys.executable, "train.py", "--config", "config.json", "--archive"], cwd=work,
+                          capture_output=True, text=True, timeout=300)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    archive = work / "myllm-artifacts.tar.gz"
+    with tarfile.open(archive) as tar:
+        names = tar.getnames()
+    assert "output/merged/model.safetensors" in names and "output/adapter/adapter_config.json" in names
+    assert "output/metrics.json" in names
+    r = client.post(f"/api/models/{model['id']}/import", files={"file": (archive.name, archive.read_bytes(), "application/gzip")})
+    job = wait_for_job(client, r.json()["id"])
+    assert job["status"] == "succeeded", job
+    version = client.get(f"/api/models/{model['id']}").json()["versions"][0]
+    assert version["source"]["base_model"] == str(tiny_model)
+    assert (version["backend"], version["ref"]) == ("ollama", "myllm-bot:v2")
+    assert Path(job["config"]["upload_path"]).exists() is False  # upload cleaned up after extraction
