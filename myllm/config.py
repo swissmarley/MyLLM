@@ -37,6 +37,9 @@ class Settings:
     max_upload_mb: int = 50_000
     cors_origins: list[str] = field(default_factory=list)
     eval_concurrency: int = 2
+    gguf_type: str = "q8_0"
+    llama_cpp_dir_override: Path | None = None
+    llama_cpp_ref: str = ""
 
     # -- derived paths -------------------------------------------------
     @property
@@ -58,6 +61,14 @@ class Settings:
     @property
     def uploads_dir(self) -> Path:
         return self.data_dir / "uploads"
+
+    @property
+    def llama_cpp_dir(self) -> Path:
+        return self.llama_cpp_dir_override or self.data_dir / "tools" / "llama.cpp"
+
+    @property
+    def gguf_enabled(self) -> bool:
+        return self.gguf_type not in ("", "none", "off")
 
     def ensure_dirs(self) -> None:
         for path in (self.data_dir, self.datasets_dir, self.jobs_dir, self.models_dir, self.uploads_dir):
@@ -82,6 +93,9 @@ class Settings:
             max_upload_mb=int(_env("MAX_UPLOAD_MB", "50000")),
             cors_origins=[o.strip() for o in cors.split(",") if o.strip()],
             eval_concurrency=int(_env("EVAL_CONCURRENCY", "2")),
+            gguf_type=(_env("GGUF_TYPE", "q8_0") or "q8_0").lower(),
+            llama_cpp_dir_override=Path(_env("LLAMA_CPP_DIR")).expanduser() if _env("LLAMA_CPP_DIR") else None,
+            llama_cpp_ref=_env("LLAMA_CPP_REF", "") or "",
         )
         return settings
 

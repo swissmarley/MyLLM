@@ -32,6 +32,10 @@ transformers>=4.43
 peft>=0.11
 accelerate>=0.30
 safetensors>=0.4
+sentencepiece>=0.1.98
+protobuf>=4.21
+pyyaml>=5.1
+requests>=2.25
 {extra}"""
 
 README = """MyLLM remote training bundle
@@ -43,7 +47,8 @@ Job: fine-tune {base_model} on dataset "{dataset}" ({rows} rows) with method "{m
        !unzip -o {zip_name} -d myllm_job && bash myllm_job/run.sh
    ).
 2. When it finishes you get myllm-artifacts.tar.gz next to run.sh. It contains *everything* the run produced:
-   output/merged (the full fine-tuned model), output/adapter (LoRA weights), metrics, progress log and config.
+   output/merged (the full fine-tuned model), output/model-q8_0.gguf (the same model for Ollama/llama.cpp,
+   converted with llama.cpp - needs git), output/adapter (LoRA weights), metrics, progress log and config.
 3. Download myllm-artifacts.tar.gz before stopping the machine - rented/free GPUs wipe their disk.
 4. In the MyLLM dashboard open Models -> {model} -> "Import" and upload the archive. It becomes a new version.
 
@@ -53,7 +58,7 @@ Tip: for gated models (Llama, Gemma) accept the licence on huggingface.co, then 
 
 def build_bundle(cfg: dict[str, Any], dataset: dict[str, Any], model_name: str) -> tuple[bytes, str]:
     zip_name = f"myllm-train-{model_name}.zip"
-    train_cfg = train_script_config(cfg, "dataset.jsonl", "output")
+    train_cfg = train_script_config(cfg, "dataset.jsonl", "output", gguf="q8_0", llama_cpp_dir="llama.cpp")
     extra = "bitsandbytes>=0.43\n" if cfg.get("method") == "qlora" else ""
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:

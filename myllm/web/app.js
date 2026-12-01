@@ -73,6 +73,20 @@ async function guard(fn, okMessage) {
 function every(ms, fn) { S.timers.push(setInterval(fn, ms)); }
 function clearTimers() { S.timers.forEach(clearInterval); S.timers = []; }
 
+// Every navigation bumps S.gen. A page that finishes loading after the user moved on must not draw over the new
+// page, so each page takes a guard at its start and calls it after every await: it throws STALE once outdated.
+const STALE = Symbol("stale-page");
+S.gen = 0;
+function pageGuard() {
+  const gen = S.gen;
+  return () => { if (gen !== S.gen) throw STALE; };
+}
+function poll(ms, render) {
+  every(ms, async () => {
+    try { if (!(await render())) clearTimers(); } catch (err) { if (err !== STALE) clearTimers(); }
+  });
+}
+
 const fmt = {
   num: (n) => (n == null ? "–" : Number(n).toLocaleString()),
   pct: (n) => (n == null ? "–" : `${(n * 100).toFixed(1)}%`),
@@ -210,6 +224,7 @@ async function login(token) {
 const routes = {};
 function route() {
   clearTimers();
+  S.gen += 1;
   const hash = location.hash.replace(/^#\/?/, "") || "overview";
   const [pathPart, query] = hash.split("?");
   const [name, param] = pathPart.split("/");
@@ -219,15 +234,18 @@ function route() {
   const handler = routes[name] || routes.overview;
   view().innerHTML = `<div class="muted">Loading…</div>`;
   Promise.resolve(handler(param, params)).catch((err) => {
+    if (err === STALE) return;
     view().innerHTML = `<div class="card error">${esc(err.message || err)}</div>`;
   });
 }
 
 // ------------------------------------------------------------------ overview
 routes.overview = async () => {
+  const live = pageGuard();
   const [status, usage, ollama] = await Promise.all([
     api("/api/status"), api("/api/usage?days=14"), api("/api/backends/ollama/models").catch(() => []),
   ]);
+  live();
   const c = status.counts;
   const t = status.training || {};
   const gpu = (t.gpus || []).map((g) => `${esc(g.name)} (${g.memory_gb} GB)`).join(", ");
@@ -272,7 +290,9 @@ routes.overview = async () => {
 
 // ------------------------------------------------------------------ playground
 routes.playground = async (_param, params) => {
+  const live = pageGuard();
   const catalog = await modelCatalog();
+  live();
   const preset = params.get("model");
   if (preset) S.chat.model = preset;
   const options = specOptions(catalog, { selected: S.chat.model }) +
@@ -404,7 +424,9 @@ async function sendChat() {
 // ------------------------------------------------------------------ models
 routes.models = async (param) => {
   if (param) return modelDetail(Number(param));
+  const live = pageGuard();
   const [models, ollama] = await Promise.all([api("/api/models"), api("/api/backends/ollama/models").catch(() => [])]);
+  live();
   view().innerHTML = `
     ${pageHead("Models", "Your models. Each has numbered versions; the <b>prod</b> version answers requests that use just the name.")}
     <div class="card">
@@ -445,7 +467,9 @@ routes.models = async (param) => {
 };
 
 async function modelDetail(id) {
+  const live = pageGuard();
   const [model, jobs] = await Promise.all([api(`/api/models/${id}`), api(`/api/jobs?model_id=${id}&limit=20`)]);
+  live();
   const prod = model.versions.find((v) => v.id === model.prod_version_id) || model.versions[0];
   const origin = location.origin;
   const describeSource = (s) => {
@@ -612,9 +636,11 @@ function jobsTable(jobs) {
 
 // ------------------------------------------------------------------ base models
 routes["base-models"] = async () => {
+  const live = pageGuard();
   const status = await api("/api/status");
   const ok = status.backends.ollama?.ok;
   const models = ok ? await api("/api/backends/ollama/models").catch(() => []) : [];
+  live();
   view().innerHTML = `
     ${pageHead("Base models", "Open-weight models served by Ollama. Your models are built on top of these.")}
     ${ok ? "" : `<div class="card error">Ollama is not reachable: ${esc(status.backends.ollama?.detail)}.
@@ -690,7 +716,9 @@ Evaluation sets: same formats - the last answer is the reference - and optionall
 
 routes.datasets = async (param) => {
   if (param) return datasetDetail(Number(param));
+  const live = pageGuard();
   const [datasets, models] = await Promise.all([api("/api/datasets"), api("/api/models")]);
+  live();
   view().innerHTML = `
     ${pageHead("Datasets", "Training data (conversations to learn from) and evaluation sets (questions with reference answers).")}
     <div class="card">
@@ -771,7 +799,9 @@ function conversation(messages, expected) {
 }
 
 async function datasetDetail(id) {
+  const live = pageGuard();
   const d = await api(`/api/datasets/${id}?limit=50`);
+  live();
   const s = d.stats || {};
   view().innerHTML = `
     ${pageHead(esc(d.name), `${badge(d.kind)} · ${fmt.num(d.num_rows)} rows · created ${fmt.ago(d.created_at)}`,
@@ -790,9 +820,11 @@ async function datasetDetail(id) {
 
 // ------------------------------------------------------------------ training
 routes.training = async (_param, params) => {
+  const live = pageGuard();
   const [models, datasets, status, jobs, catalog] = await Promise.all([
     api("/api/models"), api("/api/datasets"), api("/api/status"), api("/api/jobs?limit=50"), modelCatalog(),
   ]);
+  live();
   const train = datasets.filter((d) => d.kind === "train"), evalSets = datasets.filter((d) => d.kind === "eval");
   const env = status.training || {};
   const gpu = (env.gpus || []).map((g) => `${g.name} · ${g.memory_gb} GB`).join(", ");
@@ -873,6 +905,7 @@ routes.training = async (_param, params) => {
   if (trainingJobs.some((j) => ["queued", "running"].includes(j.status))) {
     every(4000, async () => {
       const fresh = await api("/api/jobs?limit=50").catch(() => null);
+      live();
       if (fresh && $("#jobs-slot")) $("#jobs-slot").innerHTML = jobsTable(fresh.filter((j) => j.type !== "eval"));
     });
   }
@@ -897,10 +930,13 @@ function lineChart(series, { height = 180 } = {}) {
 
 routes.jobs = async (param) => {
   const id = Number(param);
+  const live = pageGuard();
   const render = async () => {
     const job = await api(`/api/jobs/${id}`);
+    live();
     if (job.type === "eval") { location.hash = `#/evals/${id}`; return null; }
     const logs = await api(`/api/jobs/${id}/logs?tail=400`).catch(() => "");
+    live();
     const m = job.metrics || {}, r = job.result || {}, c = job.config || {};
     const active = ["queued", "running"].includes(job.status);
     const valPoints = (m.val || []).map((v, i) => [(m.history || []).length ? Math.round(((i + 1) / (m.val.length)) * (m.history.at(-1)?.step || 1)) : i, v.val_loss]);
@@ -936,14 +972,15 @@ routes.jobs = async (param) => {
     });
     return active;
   };
-  const active = await render();
-  if (active) every(3000, async () => { if (!(await render().catch(() => false))) clearTimers(); });
+  if (await render()) poll(3000, render);
 };
 
 // ------------------------------------------------------------------ evaluations
 routes.evals = async (param, params) => {
   if (param) return evalDetail(Number(param));
+  const live = pageGuard();
   const [datasets, catalog, jobs] = await Promise.all([api("/api/datasets?kind=eval"), modelCatalog(), api("/api/jobs?type=eval&limit=50")]);
+  live();
   const selDs = params.get("dataset");
   const specs = [];
   for (const m of catalog.models) for (const v of m.versions) specs.push(`${m.name}@${v.number}`);
@@ -977,14 +1014,17 @@ routes.evals = async (param, params) => {
   if (jobs.some((j) => ["queued", "running"].includes(j.status))) {
     every(4000, async () => {
       const fresh = await api("/api/jobs?type=eval&limit=50").catch(() => null);
+      live();
       if (fresh && $("#eval-jobs")) $("#eval-jobs").innerHTML = jobsTable(fresh);
     });
   }
 };
 
 async function evalDetail(id) {
+  const live = pageGuard();
   const render = async () => {
     const job = await api(`/api/jobs/${id}`);
+    live();
     const active = ["queued", "running"].includes(job.status);
     const r = job.result || {};
     const summaries = r.models || {};
@@ -996,6 +1036,7 @@ async function evalDetail(id) {
       .filter(([k]) => names.some((n) => summaries[n][k] != null));
     let items = [];
     if (!active && job.status === "succeeded") items = await api(`/api/jobs/${id}/results?limit=600`);
+    live();
     const byIndex = {};
     for (const it of items) (byIndex[it.index] ||= []).push(it);
     const promo = r.promotion;
@@ -1024,14 +1065,16 @@ async function evalDetail(id) {
     });
     return active;
   };
-  if (await render()) every(2500, async () => { if (!(await render().catch(() => false))) { clearTimers(); route(); } });
+  if (await render()) poll(2500, render);  // the final render (job done) also draws the answers
 }
 
 // ------------------------------------------------------------------ feedback
 routes.feedback = async (_param, params) => {
+  const live = pageGuard();
   const models = await api("/api/models");
   const model = params.get("model") || "", rated = params.get("rated") || "no";
   const items = await api(`/api/interactions?limit=100&rated=${rated}${model ? `&model=${encodeURIComponent(model)}` : ""}`);
+  live();
   const setQuery = (k, v) => { const p = new URLSearchParams(params); v ? p.set(k, v) : p.delete(k); location.hash = `#/feedback?${p}`; };
   view().innerHTML = `
     ${pageHead("Feedback", "Review saved conversations. 👍 good answers and corrections become training data.",
@@ -1079,7 +1122,9 @@ routes.feedback = async (_param, params) => {
 
 // ------------------------------------------------------------------ keys
 routes.keys = async () => {
+  const live = pageGuard();
   const keys = await api("/api/keys");
+  live();
   const base = `${location.origin}/v1`;
   view().innerHTML = `
     ${pageHead("API keys", "Keys for apps and scripts. They can call the /v1 API only, not this dashboard.")}
@@ -1127,7 +1172,9 @@ const reply = await client.chat.completions.create({ model: "my-assistant", mess
 // ------------------------------------------------------------------ usage
 routes.usage = async (_param, params) => {
   const days = Number(params.get("days") || 7);
+  const live = pageGuard();
   const u = await api(`/api/usage?days=${days}`);
+  live();
   const maxDay = Math.max(1, ...u.by_day.map((d) => d.requests));
   view().innerHTML = `
     ${pageHead("Usage", "Every request through the API and the playground.",

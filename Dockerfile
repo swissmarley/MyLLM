@@ -1,7 +1,7 @@
 # MyLLM server image.
 #   CPU (default):  docker build -t myllm .
 #   GPU + training: docker build -t myllm:gpu \
-#                     --build-arg BASE_IMAGE=pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime \
+#                     --build-arg BASE_IMAGE=pytorch/pytorch:2.8.0-cuda12.6-cudnn9-runtime \
 #                     --build-arg EXTRAS=train,qlora .
 ARG BASE_IMAGE=python:3.12-slim
 FROM ${BASE_IMAGE}
@@ -15,11 +15,22 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     MYLLM_PORT=8000 \
     HF_HOME=/data/hf-cache
 
+# Training images need git: it downloads llama.cpp's GGUF converter the first time a fine-tune is exported to
+# Ollama. (The CPU image cannot convert anyway - no torch - and imports ready-made GGUF files instead.)
+RUN case ",${EXTRAS}," in *,train,*) \
+      command -v git >/dev/null || (apt-get update && apt-get install -y --no-install-recommends git \
+        && rm -rf /var/lib/apt/lists/*) ;; \
+    esac
+
 WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY myllm ./myllm
+# Never replace a torch that ships with the base image: its CUDA build matches the image (and your driver).
+# Without this pin, pip may "upgrade" it to a wheel for a newer CUDA than your GPU driver supports.
 RUN pip install --upgrade pip \
- && pip install ".${EXTRAS:+[$EXTRAS]}"
+ && (pip freeze | grep -iE '^torch(==| @)' || true) > /tmp/keep-torch.txt \
+ && pip install -c /tmp/keep-torch.txt ".${EXTRAS:+[$EXTRAS]}" \
+ && rm /tmp/keep-torch.txt
 
 VOLUME /data
 EXPOSE 8000

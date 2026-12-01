@@ -80,7 +80,9 @@ def fake_ollama():
 
 @pytest.fixture
 def settings(tmp_path):
-    return Settings(data_dir=tmp_path / "data", admin_token="test-admin-token", ollama_url="http://ollama.test")
+    # GGUF conversion off by default so the suite never downloads llama.cpp; test_gguf.py turns it on with a fake.
+    return Settings(data_dir=tmp_path / "data", admin_token="test-admin-token", ollama_url="http://ollama.test",
+                    gguf_type="none")
 
 
 @pytest.fixture

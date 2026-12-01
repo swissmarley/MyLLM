@@ -42,11 +42,19 @@ class JobError(RuntimeError):
     pass
 
 
-def train_script_config(cfg: dict[str, Any], dataset_path: str, output_dir: str) -> dict[str, Any]:
-    out = {"base_model": cfg["base_model"], "dataset_path": dataset_path, "output_dir": output_dir, "merge": True}
+def train_script_config(cfg: dict[str, Any], dataset_path: str, output_dir: str, *, gguf: str | None = None,
+                        llama_cpp_dir: str | None = None, llama_cpp_ref: str | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {"base_model": cfg["base_model"], "dataset_path": dataset_path, "output_dir": output_dir,
+                           "merge": True}
     for key in TRAIN_KEYS:
         if cfg.get(key) is not None:
             out[key] = cfg[key]
+    if gguf:
+        out["gguf"] = gguf
+        if llama_cpp_dir:
+            out["llama_cpp_dir"] = llama_cpp_dir
+        if llama_cpp_ref:
+            out["llama_cpp_ref"] = llama_cpp_ref
     return out
 
 
@@ -200,7 +208,11 @@ class JobRunner:
         job_dir.mkdir(parents=True)
         output_dir = job_dir / "output"
         config_path = job_dir / "config.json"
-        config_path.write_text(json.dumps(train_script_config(cfg, dataset["path"], str(output_dir)), indent=2))
+        want_gguf = cfg.get("target", "ollama") == "ollama" and self.settings.gguf_enabled
+        config_path.write_text(json.dumps(train_script_config(
+            cfg, dataset["path"], str(output_dir), gguf=self.settings.gguf_type if want_gguf else None,
+            llama_cpp_dir=str(self.settings.llama_cpp_dir), llama_cpp_ref=self.settings.llama_cpp_ref or None,
+        ), indent=2))
 
         env = {**os.environ, "PYTHONUNBUFFERED": "1", "TOKENIZERS_PARALLELISM": "false"}
         proc = await asyncio.create_subprocess_exec(
@@ -244,6 +256,8 @@ class JobRunner:
                     metrics["val_loss"] = event.get("val_loss")
                 elif kind == "error":
                     last_error = event.get("message")
+                elif kind == "warning":
+                    metrics.setdefault("warnings", []).append(event.get("message"))
                 elif kind == "done":
                     done = event
                 if time.monotonic() - last_flush > 1.0 or kind in ("start", "eval", "done", "status"):
@@ -266,8 +280,9 @@ class JobRunner:
         source = {"type": "fine-tune", "job_id": job["id"], "base_model": cfg["base_model"],
                   "dataset_id": dataset["id"], "dataset": dataset["name"], "method": cfg.get("method", "lora"),
                   "metrics": done.get("metrics", {})}
-        version, warning = await register_model_dir(
-            self.platform, model, Path(merged), cfg.get("target", "ollama"),
+        gguf_path = Path(done["gguf_path"]) if done.get("gguf_path") else None
+        version, warning = await register_model(
+            self.platform, model, cfg.get("target", "ollama"), model_dir=Path(merged), gguf=gguf_path,
             system_prompt=cfg.get("system_prompt"), params=cfg.get("params"),
             notes=cfg.get("notes") or f"Fine-tuned from {cfg['base_model']} on '{dataset['name']}'",
             source=source, promote=bool(cfg.get("auto_promote")) and not cfg.get("eval_dataset_id"),
@@ -388,23 +403,27 @@ class JobRunner:
             shutil.rmtree(dest)
         dest.mkdir(parents=True)
         original_name = Path(cfg.get("filename") or upload.name).name
-        name = original_name.lower()
-        if name.endswith(".gguf"):
-            target_path = dest / original_name
-            shutil.move(str(upload), target_path)
-            model_dir = target_path
+        target = cfg.get("target", "ollama")
+        if original_name.lower().endswith(".gguf"):
+            gguf = dest / original_name
+            shutil.move(str(upload), gguf)
+            model_dir = None
             target = "ollama"
         else:
             await asyncio.to_thread(safe_extract, upload, dest)
             upload.unlink(missing_ok=True)
             model_dir = find_model_dir(dest)
-            if model_dir is None:
+            gguf = find_gguf(dest)
+            if model_dir is None and gguf is None:
                 raise JobError("No model found in the archive (expected a folder with config.json + "
                                "*.safetensors, or a .gguf file)")
-            target = "ollama" if model_dir.suffix == ".gguf" else cfg.get("target", "ollama")
+            if model_dir is None:
+                target = "ollama"
         self.db.update("jobs", job["id"], {"progress": 0.5})
         meta = {}
-        meta_file = (model_dir if model_dir.is_dir() else model_dir.parent) / "myllm_meta.json"
+        meta_file = (model_dir or gguf.parent) / "myllm_meta.json"
+        if not meta_file.exists() and gguf is not None:
+            meta_file = next(iter(sorted(dest.rglob("myllm_meta.json"))), meta_file)
         if meta_file.exists():
             try:
                 meta = json.loads(meta_file.read_text())
@@ -412,8 +431,8 @@ class JobRunner:
                 meta = {}
         source = {"type": "import", "file": original_name, "base_model": meta.get("base_model"),
                   "metrics": meta.get("metrics")}
-        version, warning = await register_model_dir(
-            self.platform, model, model_dir, target, system_prompt=cfg.get("system_prompt"),
+        version, warning = await register_model(
+            self.platform, model, target, model_dir=model_dir, gguf=gguf, system_prompt=cfg.get("system_prompt"),
             params=cfg.get("params"), notes=cfg.get("notes") or f"Imported from {original_name}", source=source,
             promote=bool(cfg.get("promote")), number=number,
         )
@@ -424,12 +443,29 @@ class JobRunner:
         return result
 
 
-async def register_model_dir(
+async def convert_to_gguf(platform: Platform, model_dir: Path) -> Path:
+    """Run llama.cpp's converter (through train.py --gguf-only) in the training Python environment."""
+    settings = platform.settings
+    out = model_dir.parent / f"model-{settings.gguf_type}.gguf"
+    proc = await asyncio.create_subprocess_exec(
+        settings.python_executable, str(TRAIN_SCRIPT), "--gguf-only", str(model_dir), "--outtype",
+        settings.gguf_type, "--outfile", str(out), "--llama-cpp-dir", str(settings.llama_cpp_dir),
+        *(["--llama-cpp-ref", settings.llama_cpp_ref] if settings.llama_cpp_ref else []),
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    _, err = await proc.communicate()
+    if proc.returncode != 0 or not out.exists():
+        raise JobError(err.decode("utf-8", "replace").strip()[-800:] or "GGUF conversion failed")
+    return out
+
+
+async def register_model(
     platform: Platform,
     model: dict[str, Any],
-    path: Path,
     target: str,
     *,
+    model_dir: Path | None = None,
+    gguf: Path | None = None,
     system_prompt: str | None,
     params: dict[str, Any] | None,
     notes: str,
@@ -437,34 +473,55 @@ async def register_model_dir(
     promote: bool,
     number: int | None = None,
 ) -> tuple[dict[str, Any], str | None]:
-    """Make a model directory (or .gguf) servable and register it as a new version."""
+    """Make trained weights servable and register them as a new version.
+
+    For Ollama the weights go in as GGUF: recent Ollama releases only import raw safetensors through their MLX
+    engine, which most Linux servers do not have. Order of attempts: existing GGUF -> convert the HF folder to
+    GGUF -> direct safetensors import -> serve the HF folder with transformers ('hf' backend).
+    """
     number = number or registry.next_version_number(platform.db, model["id"])
-    warning = None
+    problems: list[str] = []
     if system_prompt is None:
         prod = model.get("prod_version_id")
         system_prompt = registry.get_version(platform.db, prod)["system_prompt"] if prod else ""
+
     if target == "ollama":
         name = ollama_model_name(model["name"], number)
-        try:
-            await platform.ollama.import_directory(name, path)
-            backend, ref = "ollama", name
-        except BackendError as exc:
-            if path.is_dir() and hf_available() and "hf" in platform.backends:
-                backend, ref = "hf", str(path)
-                warning = f"Ollama import failed ({exc}); serving with the 'hf' backend instead."
+        backend = ref = None
+        if gguf is None and model_dir is not None and platform.settings.gguf_enabled:
+            try:
+                gguf = await convert_to_gguf(platform, model_dir)
+            except JobError as exc:
+                problems.append(f"GGUF conversion failed: {exc}")
+        if gguf is not None:
+            try:
+                await platform.ollama.import_directory(name, gguf)
+                backend, ref = "ollama", name
+            except BackendError as exc:
+                problems.append(f"Ollama rejected the GGUF file: {exc}")
+        if backend is None and model_dir is not None:
+            try:
+                await platform.ollama.import_directory(name, model_dir)
+                backend, ref = "ollama", name
+            except BackendError as exc:
+                problems.append(f"Ollama safetensors import failed: {exc}")
+        if backend is None:
+            if model_dir is not None and hf_available() and "hf" in platform.backends:
+                backend, ref = "hf", str(model_dir)
+                problems.append("serving with the 'hf' (transformers) backend instead")
             else:
-                raise JobError(f"Ollama import failed: {exc}") from exc
+                raise JobError("; ".join(problems) or "Nothing to import")
     elif target == "hf":
-        if not path.is_dir():
+        if model_dir is None:
             raise JobError("The 'hf' backend needs a Hugging Face model folder, not a .gguf file")
-        backend, ref = "hf", str(path)
+        backend, ref = "hf", str(model_dir)
     else:
         raise JobError(f"Unknown deployment target '{target}'")
     version = registry.create_version(
         platform.db, model["id"], backend=backend, ref=ref, system_prompt=system_prompt or "",
         params=params, notes=notes, source=source, number=number, promote=promote,
     )
-    return version, warning
+    return version, " ".join(problems) or None
 
 
 def safe_extract(archive: Path, dest: Path) -> None:
@@ -494,7 +551,7 @@ def safe_extract(archive: Path, dest: Path) -> None:
 
 
 def find_model_dir(root: Path) -> Path | None:
-    """Prefer a 'merged' folder, then any folder with config.json + weights, then a .gguf file."""
+    """A Hugging Face model folder (config.json + weights), preferring one called 'merged'."""
     candidates = []
     for config in root.rglob("config.json"):
         folder = config.parent
@@ -503,7 +560,11 @@ def find_model_dir(root: Path) -> Path | None:
     if candidates:
         candidates.sort(key=lambda p: (p.name != "merged", len(p.parts)))
         return candidates[0]
-    ggufs = sorted(root.rglob("*.gguf"))
+    return None
+
+
+def find_gguf(root: Path) -> Path | None:
+    ggufs = sorted(root.rglob("*.gguf"), key=lambda p: (len(p.parts), p.name))
     return ggufs[0] if ggufs else None
 
 

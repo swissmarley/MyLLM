@@ -24,6 +24,11 @@ train = [
   "peft>=0.11",
   "accelerate>=0.30",
   "safetensors>=0.4",
+  # llama.cpp's GGUF converter (fetched with git on first use) needs these too
+  "sentencepiece>=0.1.98",
+  "protobuf>=4.21",
+  "pyyaml>=5.1",
+  "requests>=2.25",
 ]
 # 4-bit QLoRA (CUDA only).
 qlora = ["bitsandbytes>=0.43"]

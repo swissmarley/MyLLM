@@ -14,7 +14,11 @@ config.json keys (only the first three are required):
     method        "lora" (default) | "qlora" | "full"
     epochs, learning_rate, batch_size, grad_accum, max_seq_len, lora_r, lora_alpha, lora_dropout,
     lora_target_modules, warmup_ratio, weight_decay, val_split, seed, max_steps, gradient_checkpointing,
-    train_on_prompt, merge, precision ("auto" | "bf16" | "fp16" | "fp32"), logging_steps, max_grad_norm
+    train_on_prompt, merge, precision ("auto" | "bf16" | "fp16" | "fp32"), logging_steps, max_grad_norm,
+    gguf ("q8_0" | "f16" | "bf16" | null): also export the merged model as GGUF for Ollama / llama.cpp
+    (downloads llama.cpp's converter with git on first use; llama_cpp_dir / llama_cpp_ref to customise)
+
+    python train.py --gguf-only path/to/merged --outtype q8_0      # just convert an existing model folder
 
 Progress is printed as lines starting with "@@MYLLM " followed by JSON, and also appended to
 <output_dir>/progress.jsonl. With --archive every output (merged model, adapter, metrics, logs, config)
@@ -59,6 +63,7 @@ DEFAULTS = {
     "precision": "auto",
     "logging_steps": 1,
     "max_grad_norm": 1.0,
+    "gguf": None,
 }
 
 # Used only when the base model has no chat template (typical for raw pre-trained checkpoints).
@@ -377,8 +382,83 @@ def train(cfg: dict) -> dict:
     meta = {"base_model": cfg["base_model"], "method": method, "config": cfg, "metrics": metrics}
     target = merged_dir if merged_dir.exists() else adapter_dir
     (target / "myllm_meta.json").write_text(json.dumps(meta, indent=2, default=str))
+    gguf_path = None
+    if cfg.get("gguf") and merged_dir.exists():
+        emit("status", stage="converting_gguf")
+        try:
+            gguf_path = convert_to_gguf(merged_dir, output_dir / f"model-{cfg['gguf']}.gguf", cfg["gguf"],
+                                        cfg.get("llama_cpp_dir"), cfg.get("llama_cpp_ref"))
+            log(f"GGUF written to {gguf_path} ({gguf_path.stat().st_size / 1024**2:.0f} MB)")
+        except Exception as exc:  # noqa: BLE001 - the merged model is still usable
+            log(f"WARNING: {exc}")
+            emit("warning", message=str(exc)[:1000])
     return {"metrics": metrics, "merged_dir": str(merged_dir) if merged_dir.exists() else None,
-            "adapter_dir": str(adapter_dir) if adapter_dir.exists() else None}
+            "adapter_dir": str(adapter_dir) if adapter_dir.exists() else None,
+            "gguf_path": str(gguf_path) if gguf_path else None}
+
+
+# ---------------------------------------------------------------------------- GGUF export
+
+LLAMA_CPP_REPO = "https://github.com/ggml-org/llama.cpp"
+GGUF_TYPES = ("q8_0", "f16", "bf16", "f32", "auto")
+
+
+def default_llama_cpp_dir() -> Path:
+    env = os.environ.get("MYLLM_LLAMA_CPP_DIR")
+    return Path(env) if env else Path.home() / ".cache" / "myllm" / "llama.cpp"
+
+
+def ensure_llama_cpp(path: Path, ref: str | None = None) -> Path:
+    """Fetch llama.cpp's converter (convert_hf_to_gguf.py + its Python packages) once, with git."""
+    import subprocess
+
+    path = Path(path)
+    if (path / "convert_hf_to_gguf.py").exists():
+        return path
+    if shutil.which("git") is None:
+        raise RuntimeError("git is needed to download llama.cpp's GGUF converter")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(path.name + ".partial")
+    branch = ["--branch", ref] if ref else []
+    attempts = [
+        (["git", "clone", "--depth", "1", "--filter=blob:none", "--sparse", *branch, LLAMA_CPP_REPO, str(partial)],
+         ["git", "-C", str(partial), "sparse-checkout", "set", "conversion", "gguf-py"]),
+        (["git", "clone", "--depth", "1", *branch, LLAMA_CPP_REPO, str(partial)], None),
+    ]
+    last = ""
+    for clone, sparse in attempts:
+        shutil.rmtree(partial, ignore_errors=True)
+        proc = subprocess.run(clone, capture_output=True, text=True)
+        if proc.returncode == 0 and sparse:
+            proc = subprocess.run(sparse, capture_output=True, text=True)
+        if proc.returncode == 0 and (partial / "convert_hf_to_gguf.py").exists():
+            shutil.rmtree(path, ignore_errors=True)
+            partial.rename(path)
+            return path
+        last = (proc.stderr or proc.stdout)[-500:]
+    raise RuntimeError(f"could not download llama.cpp: {last}")
+
+
+def convert_to_gguf(model_dir: Path, outfile: Path, outtype: str = "q8_0", llama_cpp_dir: Path | None = None,
+                    ref: str | None = None) -> Path:
+    """Convert a Hugging Face model folder to a single GGUF file (the format Ollama/llama.cpp load)."""
+    import subprocess
+
+    if outtype not in GGUF_TYPES:
+        raise ValueError(f"GGUF type must be one of {', '.join(GGUF_TYPES)}")
+    llama = ensure_llama_cpp(Path(llama_cpp_dir) if llama_cpp_dir else default_llama_cpp_dir(), ref)
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [str(llama / "gguf-py"),
+                                                                     os.environ.get("PYTHONPATH")]))}
+    cmd = [sys.executable, str(llama / "convert_hf_to_gguf.py"), str(model_dir), "--outfile", str(outfile),
+           "--outtype", outtype]
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    if proc.returncode != 0 or not Path(outfile).exists():
+        output = (proc.stdout + proc.stderr).strip()
+        hint = ""
+        if "No module named" in output:
+            hint = " (the converter needs torch, transformers, sentencepiece and protobuf: pip install 'myllm[train]')"
+        raise RuntimeError(f"GGUF conversion failed{hint}: {output[-800:]}")
+    return Path(outfile)
 
 
 def make_archive(output_dir: Path, extra: list[Path]) -> Path:
@@ -394,14 +474,34 @@ def make_archive(output_dir: Path, extra: list[Path]) -> Path:
 def main(argv: list[str] | None = None) -> int:
     global _progress_file
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--config", required=True)
+    parser.add_argument("--config", help="training config (JSON)")
     parser.add_argument("--archive", action="store_true", help="pack all outputs into myllm-artifacts.tar.gz")
+    parser.add_argument("--gguf-only", metavar="MODEL_DIR", help="only convert a Hugging Face model folder to GGUF")
+    parser.add_argument("--outtype", default="q8_0", choices=GGUF_TYPES)
+    parser.add_argument("--outfile", help="GGUF output path (default: <MODEL_DIR>/../model-<outtype>.gguf)")
+    parser.add_argument("--llama-cpp-dir", help="where llama.cpp's converter lives / is downloaded to")
+    parser.add_argument("--llama-cpp-ref", help="llama.cpp tag/branch to download (default: its default branch)")
     args = parser.parse_args(argv)
+
+    if args.gguf_only:
+        model_dir = Path(args.gguf_only).resolve()
+        out = Path(args.outfile) if args.outfile else model_dir.parent / f"model-{args.outtype}.gguf"
+        try:
+            path = convert_to_gguf(model_dir, out, args.outtype, args.llama_cpp_dir, args.llama_cpp_ref)
+        except Exception as exc:  # noqa: BLE001
+            print(str(exc), file=sys.stderr)
+            return 1
+        print(path)
+        return 0
+    if not args.config:
+        parser.error("--config is required")
 
     config_path = Path(args.config).resolve()
     user_cfg = json.loads(config_path.read_text())
     cfg = {**DEFAULTS, **{k: v for k, v in user_cfg.items() if v is not None}}
     base_dir = config_path.parent
+    if cfg.get("llama_cpp_dir") and not os.path.isabs(cfg["llama_cpp_dir"]):
+        cfg["llama_cpp_dir"] = str((base_dir / cfg["llama_cpp_dir"]).resolve())
     for key in ("dataset_path", "output_dir"):
         if key not in cfg:
             print(f"config is missing '{key}'", file=sys.stderr)

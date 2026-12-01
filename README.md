@@ -68,7 +68,10 @@ With an NVIDIA GPU (needs the NVIDIA Container Toolkit):
 docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
 ```
 
-This also builds MyLLM with PyTorch + PEFT so fine-tuning runs on the same machine.
+This also builds MyLLM with PyTorch + PEFT so fine-tuning runs on the same machine. The image starts from
+`pytorch/pytorch:2.8.0-cuda12.6-cudnn9-runtime` and never replaces its PyTorch build, so it needs an NVIDIA
+driver that supports CUDA 12.6 (driver 560 or newer; most 12.x drivers work through CUDA's minor-version
+compatibility). Change `BASE_IMAGE` in `docker-compose.gpu.yml` to match an older or newer driver.
 
 ## Quick start without Docker
 
@@ -142,14 +145,22 @@ and progress/loss curves are streamed live to the dashboard.
 * *Anywhere else* – **Download remote bundle** produces a zip with `train.py`, your dataset, the config and
   `run.sh`. On Colab/Kaggle: upload the zip and run
   `!unzip -o myllm-train-*.zip -d job && bash job/run.sh`. On any GPU box: `bash run.sh`.
-  When it finishes, every output (merged model, LoRA adapter, metrics, progress log, config, training log)
-  is packed into **one file, `myllm-artifacts.tar.gz`** – download it before the machine is shut down, because
-  rented and free GPUs wipe their disks. Upload it in *Models → your model → Import trained weights*.
+  When it finishes, every output (merged model, the same model as GGUF, LoRA adapter, metrics, progress log,
+  config, training log) is packed into **one file, `myllm-artifacts.tar.gz`** – download it before the machine
+  is shut down, because rented and free GPUs wipe their disks. Upload it in *Models → your model → Import
+  trained weights*.
 
-**After training** the merged model is imported into Ollama as `myllm-<model>:v<N>` and registered as a new
-version (or served directly with transformers if you pick the `hf` target, or if Ollama cannot import that
-architecture). Attach an evaluation set and tick *auto-promote*: the new version is evaluated against production
-and promoted only if it scores at least as well.
+**After training** the merged model is converted to **GGUF** (8-bit `q8_0` by default) with llama.cpp's official
+converter and imported into Ollama as `myllm-<model>:v<N>`, then registered as a new version. Why GGUF: recent
+Ollama releases only import raw safetensors through their MLX engine, which most Linux servers don't have, while
+GGUF imports everywhere (and Ollama picks up the chat template from it). The converter is downloaded once with
+`git` (a ~5 MB sparse checkout) into `<data>/tools/llama.cpp`. If conversion fails, MyLLM tries Ollama's direct
+safetensors import, and as a last resort serves the folder with transformers (`hf` backend) – the job page says
+which path was taken. You can also convert any model folder by hand:
+`python myllm/training/train.py --gguf-only path/to/model --outtype q8_0`.
+
+Attach an evaluation set and tick *auto-promote*: the new version is evaluated against production and promoted
+only if it scores at least as well.
 
 Rough GPU memory needs (batch size 1–4, 1–2k token sequences): LoRA on 0.5–1.5B models fits a free 16 GB T4;
 QLoRA on 7–8B models needs ~10–16 GB; LoRA in 16-bit on 7–8B models needs ~24 GB+; full fine-tuning needs
@@ -219,7 +230,10 @@ Environment variables (all optional):
 | `MYLLM_REQUEST_TIMEOUT` | `600` | seconds to wait for a backend |
 | `MYLLM_MAX_UPLOAD_MB` | `50000` | largest accepted model upload |
 | `MYLLM_CORS_ORIGINS` | – | comma-separated origins allowed to call the API from browsers |
-| `MYLLM_PYTHON` | current interpreter | Python used to run training jobs |
+| `MYLLM_PYTHON` | current interpreter | Python used to run training jobs and the GGUF converter |
+| `MYLLM_GGUF_TYPE` | `q8_0` | GGUF precision for Ollama exports: `q8_0`, `f16`, `bf16`, `f32`, or `none` to skip conversion |
+| `MYLLM_LLAMA_CPP_DIR` | `<data>/tools/llama.cpp` | where llama.cpp's converter is downloaded |
+| `MYLLM_LLAMA_CPP_REF` | default branch | llama.cpp tag/branch to download (pin it for reproducible exports) |
 | `HF_TOKEN`, `HF_HOME` | – | Hugging Face credentials / cache location |
 
 ## Security
@@ -250,10 +264,24 @@ python -m venv .venv && .venv/bin/pip install -e ".[dev]"   # add ,train to run 
 .venv/bin/pytest -q
 ```
 
-The test-suite runs against an in-memory fake of the Ollama API. With the `train` extra installed it also
-fine-tunes a tiny randomly initialised Llama model on CPU end to end: training through the API, import into
+The default test-suite runs against an in-memory fake of the Ollama API. With the `train` extra installed it
+also fine-tunes a tiny randomly initialised Llama model on CPU end to end: training through the API, import into
 (fake) Ollama, serving with transformers, evaluation + auto-promotion, cancellation, and the full remote-bundle
 round trip.
+
+`tests/test_integration_real.py` runs the same flows against a **real Ollama server and real Hugging Face
+models** (opt-in, downloads a few hundred MB):
+
+```bash
+MYLLM_IT_OLLAMA_URL=http://127.0.0.1:11434 MYLLM_IT_HF_BASE=HuggingFaceTB/SmolLM2-135M-Instruct \
+  .venv/bin/pytest -q -s tests/test_integration_real.py
+```
+
+It pulls `qwen2.5:0.5b` and `all-minilm`, chats (streaming and not) through MyLLM and through the official
+OpenAI SDK against a live server, fine-tunes the base model on CPU to learn a new name, exports it to GGUF,
+imports it into Ollama, checks that the answer changed, evaluates and auto-promotes it, and repeats the
+remote-bundle round trip with real weights. Last verified with Ollama 0.40.19, SmolLM2-135M-Instruct and
+Qwen2.5-0.5B-Instruct, transformers 5.25 and PEFT 0.22.
 
 ```
 myllm/

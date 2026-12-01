@@ -14,7 +14,7 @@ services:
     build:
       context: .
       args:
-        BASE_IMAGE: pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+        BASE_IMAGE: pytorch/pytorch:2.8.0-cuda12.6-cudnn9-runtime
         EXTRAS: train,qlora
     image: myllm:gpu
     shm_size: 2gb
