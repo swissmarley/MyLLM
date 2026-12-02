@@ -168,6 +168,28 @@ several times more. CPU training only makes sense for toy models.
 
 For gated base models (Llama, Gemma) accept the licence on Hugging Face and set `HF_TOKEN`.
 
+### Qwen3.8, Gemma 4 and other multimodal / reasoning models
+
+* **Multimodal checkpoints** (Qwen3.5/3.6/3.8, Gemma 4) are loaded with the class the checkpoint declares, LoRA
+  goes on the language model only, and the merged model keeps its vision (and audio) tower, architecture and
+  processor files. The GGUF export contains the text model.
+* **Ollama formatting**: these families are formatted by Ollama's built-in renderers rather than a template, so
+  imports set them like the official models do – Gemma 4 → `gemma4`, Qwen3.8 → `qwen3.8` (parser `qwen3.5`),
+  Qwen3.5/3.6 → `qwen3.5`. Without this an imported Gemma 4 would receive prompts without turn markers.
+* **Reasoning**: their "thinking" is returned separately as `reasoning_content` and can be switched off per
+  request (`"reasoning_effort": "none"` or `"think": false`) or per version (`{"think": false}` in its
+  parameters). Thinking counts against `max_tokens`: with a small limit the answer can be empty.
+* **Training data without reasoning** teaches the model to answer directly: Qwen3.8's template wraps each
+  training answer in an empty `<think></think>` block. Include the reasoning in your data if you want to keep it.
+  Qwen3.8's template also adds a default system preamble ("Reasoning effort is set to xhigh…").
+* **Sizes**: Gemma 4 comes as E2B, E4B, 12B, 26B-A4B (MoE) and 31B; Qwen3.8 starts at 27B. Gemma 4 E2B/E4B run
+  in Ollama on a CPU; Qwen3.8-27B needs ~17 GB (4-bit) to serve and a 48 GB GPU for QLoRA.
+
+Verified with real Ollama 0.40.19: `gemma4:e2b` chat/streaming/reasoning through MyLLM, and for both
+architectures (real configs and tokenizers, tiny random weights) the whole path LoRA → merge → GGUF → Ollama
+import with the right renderer → chat (`tests/test_integration_real.py`). A fine-tune of the real Qwen3.8-27B
+weights on a GPU has not been run yet.
+
 ---
 
 ## Datasets
