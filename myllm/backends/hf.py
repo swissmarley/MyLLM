@@ -70,9 +70,10 @@ class HFBackend(Backend):
 
     # -- generation --------------------------------------------------------
     @staticmethod
-    def _prompt(tokenizer, messages):
+    def _prompt(tokenizer, messages, think=None):
         if getattr(tokenizer, "chat_template", None):
-            return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+            extra = {} if think is None else {"enable_thinking": bool(think)}  # Qwen3-style templates
+            return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, **extra)
         text = "".join(f"{m['role']}: {m['content']}\n" for m in messages)
         return text + "assistant:"
 
@@ -100,8 +101,8 @@ class HFBackend(Backend):
             kwargs["tokenizer"] = tokenizer
         return kwargs
 
-    def _encode(self, model, tokenizer, messages):
-        prompt = self._prompt(tokenizer, messages)
+    def _encode(self, model, tokenizer, messages, think=None):
+        prompt = self._prompt(tokenizer, messages, think)
         inputs = tokenizer(prompt, return_tensors="pt", add_special_tokens=False)
         return {k: v.to(model.device) for k, v in inputs.items()}
 
@@ -111,7 +112,7 @@ class HFBackend(Backend):
         model, tokenizer = self._load(ref)
         if params.get("seed") is not None:
             torch.manual_seed(int(params["seed"]))
-        inputs = self._encode(model, tokenizer, messages)
+        inputs = self._encode(model, tokenizer, messages, params.get("think"))
         with self._gen_lock, torch.no_grad():
             output = model.generate(**inputs, **self._gen_kwargs(tokenizer, params))
         new_tokens = output[0][inputs["input_ids"].shape[1]:]
@@ -131,7 +132,7 @@ class HFBackend(Backend):
         model, tokenizer = await asyncio.to_thread(self._load, ref)
         from transformers import TextIteratorStreamer
 
-        inputs = self._encode(model, tokenizer, messages)
+        inputs = self._encode(model, tokenizer, messages, params.get("think"))
         streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
         kwargs = {**inputs, **self._gen_kwargs(tokenizer, params), "streamer": streamer}
         errors: list[BaseException] = []

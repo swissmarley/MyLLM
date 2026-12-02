@@ -348,7 +348,7 @@ class JobRunner:
                         verdict = await chat_once(
                             self.platform, cfg["judge_model"],
                             evals.judge_messages(question, result.content, row.get("expected")),
-                            {"temperature": 0, "max_tokens": 8},
+                            {"temperature": 0, "max_tokens": 8, "think": False},
                         )
                         judge_score = evals.parse_judge_score(verdict.content)
                     item.update(evals.score_item(result.content, row, judge_score))

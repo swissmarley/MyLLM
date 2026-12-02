@@ -50,6 +50,16 @@ class ChatRequest(BaseModel):
     frequency_penalty: float | None = None
     repeat_penalty: float | None = None
     num_ctx: int | None = None
+    # Reasoning models: OpenAI's reasoning_effort ("none"/"minimal" turn thinking off) or MyLLM's plain `think`.
+    reasoning_effort: str | None = None
+    think: bool | None = None
+
+    def thinking(self) -> bool | None:
+        if self.think is not None:
+            return self.think
+        if self.reasoning_effort:
+            return self.reasoning_effort.lower() not in ("none", "minimal", "off")
+        return None
 
     def params(self) -> dict[str, Any]:
         return {
@@ -63,6 +73,7 @@ class ChatRequest(BaseModel):
             "frequency_penalty": self.frequency_penalty,
             "repeat_penalty": self.repeat_penalty,
             "num_ctx": self.num_ctx,
+            "think": self.thinking(),
         }
 
 
@@ -91,6 +102,13 @@ def openai_error(message: str, status: int, err_type: str = "invalid_request_err
 
 def _usage(prompt: int, completion: int) -> dict[str, int]:
     return {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion}
+
+
+def _message(content: str, reasoning: str = "") -> dict[str, Any]:
+    message: dict[str, Any] = {"role": "assistant", "content": content}
+    if reasoning:
+        message["reasoning_content"] = reasoning  # the field Open WebUI, LibreChat & co. display as "thinking"
+    return message
 
 
 def _sse(data: dict[str, Any] | str) -> str:
@@ -141,7 +159,7 @@ async def chat_completions(body: ChatRequest, request: Request, caller: Caller =
             "created": created,
             "model": body.model,
             "system_fingerprint": prepared.resolved.label,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": result.content},
+            "choices": [{"index": 0, "message": _message(result.content, result.reasoning),
                          "finish_reason": result.finish_reason}],
             "usage": _usage(result.prompt_tokens, result.completion_tokens),
         })
@@ -155,6 +173,9 @@ async def chat_completions(body: ChatRequest, request: Request, caller: Caller =
                                          "finish_reason": None}]})
         try:
             async for chunk in inference.stream(platform, prepared, caller.key_id):
+                if chunk.reasoning:
+                    yield _sse({**base, "choices": [{"index": 0, "delta": {"reasoning_content": chunk.reasoning},
+                                                     "finish_reason": None}]})
                 if chunk.delta:
                     yield _sse({**base, "choices": [{"index": 0, "delta": {"content": chunk.delta},
                                                      "finish_reason": None}]})

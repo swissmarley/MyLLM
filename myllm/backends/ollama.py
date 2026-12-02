@@ -91,20 +91,36 @@ class OllamaBackend(Backend):
             return f"Ollama HTTP {response.status_code}: {response.text[:300]}"
 
     def _chat_body(self, ref, messages, params, stream: bool) -> dict[str, Any]:
-        return {
+        body = {
             "model": ref,
             "messages": messages,
             "stream": stream,
             "options": to_options(params),
             "keep_alive": self.keep_alive,
         }
+        if params.get("think") is not None:
+            body["think"] = bool(params["think"])
+        return body
+
+    @staticmethod
+    def _no_thinking_support(exc: BackendError) -> bool:
+        return "does not support thinking" in str(exc)
 
     # -- inference ---------------------------------------------------------
     async def chat(self, ref, messages, params) -> ChatResult:
-        response = await self._request("POST", "/api/chat", json=self._chat_body(ref, messages, params, False))
+        body = self._chat_body(ref, messages, params, False)
+        try:
+            response = await self._request("POST", "/api/chat", json=body)
+        except BackendError as exc:
+            if not (body.get("think") and self._no_thinking_support(exc)):
+                raise
+            body.pop("think")  # asked to think, but this model cannot: answer normally
+            response = await self._request("POST", "/api/chat", json=body)
         data = response.json()
+        message = data.get("message", {})
         return ChatResult(
-            content=data.get("message", {}).get("content", ""),
+            content=message.get("content", ""),
+            reasoning=message.get("thinking") or "",
             prompt_tokens=int(data.get("prompt_eval_count") or 0),
             completion_tokens=int(data.get("eval_count") or 0),
             finish_reason=_finish(data.get("done_reason")),
@@ -112,6 +128,17 @@ class OllamaBackend(Backend):
 
     async def stream_chat(self, ref, messages, params) -> AsyncIterator[StreamChunk]:
         body = self._chat_body(ref, messages, params, True)
+        try:
+            async for chunk in self._stream(body):
+                yield chunk
+        except BackendError as exc:
+            if not (body.get("think") and self._no_thinking_support(exc)):
+                raise
+            body.pop("think")
+            async for chunk in self._stream(body):
+                yield chunk
+
+    async def _stream(self, body: dict[str, Any]) -> AsyncIterator[StreamChunk]:
         try:
             async with self._client.stream("POST", "/api/chat", json=body) as response:
                 if response.status_code >= 400:
@@ -123,10 +150,11 @@ class OllamaBackend(Backend):
                     data = json.loads(line)
                     if data.get("error"):
                         raise BackendError("Ollama: " + str(data["error"]))
-                    delta = data.get("message", {}).get("content", "")
+                    message = data.get("message", {})
+                    delta, thinking = message.get("content", ""), message.get("thinking") or ""
+                    if delta or thinking:
+                        yield StreamChunk(delta=delta, reasoning=thinking)
                     if data.get("done"):
-                        if delta:
-                            yield StreamChunk(delta=delta)
                         yield StreamChunk(
                             done=True,
                             prompt_tokens=int(data.get("prompt_eval_count") or 0),
@@ -134,8 +162,6 @@ class OllamaBackend(Backend):
                             finish_reason=_finish(data.get("done_reason")),
                         )
                         return
-                    if delta:
-                        yield StreamChunk(delta=delta)
         except httpx.ConnectError as exc:
             raise BackendError(f"Cannot reach Ollama at {self.base_url}: {exc}", status=503) from exc
 

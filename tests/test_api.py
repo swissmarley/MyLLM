@@ -164,3 +164,40 @@ def test_usage_and_status(client):
     status = client.get("/api/status").json()
     assert status["backends"]["ollama"]["ok"] and status["backends"]["echo"]["ok"]
     assert status["counts"]["requests_24h"] == 3
+
+
+def test_reasoning_models(client, fake_ollama):
+    fake_ollama.models["thinker:1b"] = {"name": "thinker:1b", "size": 1, "details": {}}
+    make_model(client, "deep", backend="ollama", ref="thinker:1b")
+    msgs = [{"role": "user", "content": "why?"}]
+
+    r = client.post("/v1/chat/completions", json={"model": "deep", "messages": msgs}).json()
+    message = r["choices"][0]["message"]
+    assert message["content"] == "ollama says: why?"
+    assert message["reasoning_content"] == "hmm, let me think"
+    assert "think" not in fake_ollama.chats[-1]  # model default unless asked
+
+    r = client.post("/v1/chat/completions", json={"model": "deep", "reasoning_effort": "none", "messages": msgs}).json()
+    assert fake_ollama.chats[-1]["think"] is False and "reasoning_content" not in r["choices"][0]["message"]
+    client.post("/v1/chat/completions", json={"model": "deep", "reasoning_effort": "high", "messages": msgs})
+    assert fake_ollama.chats[-1]["think"] is True
+
+    r = client.post("/v1/chat/completions", json={"model": "deep", "stream": True, "messages": msgs})
+    events = sse_events(r.text)[:-1]
+    deltas = [e["choices"][0]["delta"] for e in events if e.get("choices")]
+    assert "".join(d.get("reasoning_content", "") for d in deltas) == "hmm, let me think"
+    assert "".join(d.get("content", "") for d in deltas) == "ollama says: why?"
+
+    # asking a model that cannot think to think falls back to a normal answer instead of an error
+    make_model(client, "plain", backend="ollama", ref="llama3.2:1b")
+    r = client.post("/v1/chat/completions", json={"model": "plain", "think": True, "messages": msgs})
+    assert r.status_code == 200 and r.json()["choices"][0]["message"]["content"] == "ollama says: why?"
+    r = client.post("/v1/chat/completions", json={"model": "plain", "think": True, "stream": True, "messages": msgs})
+    assert "ollama" in r.text and "error" not in r.text
+
+    # a per-version default: thinking off for this model unless the request says otherwise
+    model_id = next(m["id"] for m in client.get("/api/models").json() if m["name"] == "deep")
+    client.post(f"/api/models/{model_id}/versions", json={"backend": "ollama", "ref": "thinker:1b",
+                                                           "params": {"think": False}, "promote": True})
+    client.post("/v1/chat/completions", json={"model": "deep", "messages": msgs})
+    assert fake_ollama.chats[-1]["think"] is False

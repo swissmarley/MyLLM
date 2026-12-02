@@ -17,6 +17,7 @@ PARAM_KEYS = (
     "frequency_penalty",
     "repeat_penalty",
     "num_ctx",
+    "think",  # reasoning models (Qwen3.x, Gemma 4, ...): True / False; None = the model's default
 )
 
 
@@ -34,11 +35,13 @@ class ChatResult:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     finish_reason: str = "stop"
+    reasoning: str = ""  # the "thinking" of reasoning models, kept apart from the answer
 
 
 @dataclass
 class StreamChunk:
     delta: str = ""
+    reasoning: str = ""
     done: bool = False
     prompt_tokens: int = 0
     completion_tokens: int = 0

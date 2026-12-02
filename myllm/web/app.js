@@ -314,6 +314,9 @@ routes.playground = async (_param, params) => {
           <div><label>Temperature</label><input id="pg-temp" type="number" step="0.1" min="0" max="2" placeholder="default"></div>
           <div><label>Max tokens</label><input id="pg-max" type="number" min="1" placeholder="default"></div>
         </div>
+        <div><label>Reasoning <span class="hint">(Qwen3.x, Gemma 4…)</span></label><select id="pg-think">
+          <option value="">model default</option><option value="on">on - think first, slower</option>
+          <option value="off">off - answer directly</option></select></div>
         <label class="check"><input type="checkbox" id="pg-capture" checked> Save chats for feedback</label>
         <button class="btn" id="pg-clear" type="button">New chat</button>
         <p class="muted small">Address versions as <code>name@3</code>; plain <code>name</code> uses the production version.</p>
@@ -346,7 +349,9 @@ function renderChat() {
     const editing = m.editing ? `
         <textarea data-correction="${i}" rows="4" style="margin-top:6px">${esc(m.correction || m.content)}</textarea>
         <div class="row" style="margin-top:6px"><button class="btn small primary" data-save="${i}">Save correction</button></div>` : "";
-    return `<div class="msg assistant"><div class="bubble">${esc(m.content) || '<span class="muted">…</span>'}</div>
+    const thinking = m.reasoning ? `<details class="thinking"${m.content ? "" : " open"}>
+        <summary>Thinking${m.content ? "" : "…"}</summary><div>${esc(m.reasoning)}</div></details>` : "";
+    return `<div class="msg assistant">${thinking}<div class="bubble">${esc(m.content) || '<span class="muted">…</span>'}</div>
         ${m.correction && !m.editing ? `<div class="small muted">Corrected: ${esc(m.correction)}</div>` : ""}
         <div class="meta">${esc(m.label || "")} ${meta}</div>${editing}</div>`;
   }).join("");
@@ -379,9 +384,10 @@ async function sendChat() {
   const history = S.chat.messages.filter((m) => m !== reply).map((m) => ({ role: m.role, content: m.content }));
   const system = $("#pg-system").value.trim();
   const body = { model: S.chat.model, messages: system ? [{ role: "system", content: system }, ...history] : history, stream: true };
-  const temp = $("#pg-temp").value, max = $("#pg-max").value;
+  const temp = $("#pg-temp").value, max = $("#pg-max").value, think = $("#pg-think").value;
   if (temp !== "") body.temperature = Number(temp);
   if (max !== "") body.max_tokens = Number(max);
+  if (think) body.think = think === "on";
   try {
     const res = await api("/v1/chat/completions", {
       body, raw: true,
@@ -403,9 +409,18 @@ async function sendChat() {
         if (data === "[DONE]") continue;
         const chunk = JSON.parse(data);
         if (chunk.error) throw new ApiError(chunk.error.message);
-        const delta = chunk.choices?.[0]?.delta?.content;
-        if (delta) {
-          reply.content += delta;
+        const d = chunk.choices?.[0]?.delta || {};
+        if (d.reasoning_content) {
+          const first = !reply.reasoning;
+          reply.reasoning = (reply.reasoning || "") + d.reasoning_content;
+          if (first) renderChat();
+          const blocks = $$(".msg.assistant .thinking div");
+          if (blocks.length) blocks[blocks.length - 1].textContent = reply.reasoning;
+        }
+        if (d.content) {
+          const first = !reply.content;
+          reply.content += d.content;
+          if (first && reply.reasoning) renderChat();  // collapse the thinking box once the answer starts
           const bubbles = $$(".msg.assistant .bubble");
           if (bubbles.length) bubbles[bubbles.length - 1].textContent = reply.content;
         }

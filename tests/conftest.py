@@ -34,8 +34,23 @@ class FakeOllama:
             self.chats.append(body)
             if body["model"] not in self.models:
                 return httpx.Response(404, json={"error": f"model '{body['model']}' not found"})
+            thinker = "think" in body["model"]
+            if body.get("think") and not thinker:
+                return httpx.Response(400, json={"error": f"\"{body['model']}\" does not support thinking"})
             last = body["messages"][-1]["content"]
             reply = f"ollama says: {last}"
+            if thinker and body.get("think") is not False:
+                thought = "hmm, let me think"
+                if body.get("stream"):
+                    lines = [json.dumps({"message": {"role": "assistant", "content": "", "thinking": t}, "done": False})
+                             for t in ("hmm, ", "let me think")]
+                    lines += [json.dumps({"message": {"role": "assistant", "content": reply}, "done": False}),
+                              json.dumps({"message": {"role": "assistant", "content": ""}, "done": True,
+                                          "done_reason": "stop", "prompt_eval_count": 5, "eval_count": 9})]
+                    return httpx.Response(200, content="\n".join(lines).encode())
+                return httpx.Response(200, json={"message": {"role": "assistant", "content": reply, "thinking": thought},
+                                                 "done": True, "done_reason": "stop", "prompt_eval_count": 5,
+                                                 "eval_count": 9})
             if body.get("stream"):
                 words = reply.split(" ")
                 lines = [json.dumps({"message": {"role": "assistant", "content": (" " if i else "") + w},
