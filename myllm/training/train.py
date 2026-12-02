@@ -15,6 +15,7 @@ config.json keys (only the first three are required):
     epochs, learning_rate, batch_size, grad_accum, max_seq_len, lora_r, lora_alpha, lora_dropout,
     lora_target_modules, warmup_ratio, weight_decay, val_split, seed, max_steps, gradient_checkpointing,
     train_on_prompt, merge, precision ("auto" | "bf16" | "fp16" | "fp32"), logging_steps, max_grad_norm,
+    sample_prompts: list of prompts answered by the trained model right after training (shown in the log)
     gguf ("q8_0" | "f16" | "bf16" | null): also export the merged model as GGUF for Ollama / llama.cpp
     (downloads llama.cpp's converter with git on first use; llama_cpp_dir / llama_cpp_ref to customise)
 
@@ -238,6 +239,30 @@ def pick_precision(torch, requested: str):
     return torch.float32
 
 
+def sample_answers(model, tokenizer, prompts, device, torch, max_new_tokens: int = 48) -> list[dict]:
+    """Answer a few prompts with the just-trained model (still in memory) so you see what it learned right away."""
+    results = []
+    if not prompts:
+        return results
+    emit("status", stage="sampling")
+    model.eval()
+    was_cached = getattr(model.config, "use_cache", None)
+    model.config.use_cache = True
+    for prompt in prompts[:8]:
+        text = render(tokenizer, [{"role": "user", "content": prompt}], add_generation_prompt=True)
+        inputs = tokenizer(text, return_tensors="pt", add_special_tokens=False).to(device)
+        with torch.no_grad():
+            out = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False,
+                                 pad_token_id=tokenizer.pad_token_id)
+        answer = tokenizer.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True).strip()
+        results.append({"prompt": prompt, "answer": answer})
+        emit("sample", prompt=prompt, answer=answer)
+        log(f"Q: {prompt}\nA: {answer}")
+    model.config.use_cache = was_cached
+    model.train()
+    return results
+
+
 def evaluate(model, examples, cfg, pad_id, device, dtype, torch):
     model.eval()
     total, count = 0.0, 0
@@ -406,6 +431,8 @@ def train(cfg: dict) -> dict:
             best_val = val_loss if best_val is None else min(best_val, val_loss)
             emit("eval", epoch=epoch, step=state["step"], val_loss=round(val_loss, 5))
     step = state["step"]
+    train_seconds = round(time.time() - started, 1)
+    samples = sample_answers(model, tokenizer, cfg.get("sample_prompts") or [], device, torch)
 
     emit("status", stage="saving")
     metrics = {
@@ -413,10 +440,12 @@ def train(cfg: dict) -> dict:
         "best_val_loss": round(best_val, 5) if best_val is not None else None,
         "steps": step,
         "epochs_run": epoch,
-        "train_seconds": round(time.time() - started, 1),
+        "train_seconds": train_seconds,
         "train_examples": len(train_examples),
         "trainable_params": trainable,
     }
+    if samples:
+        metrics["samples"] = samples
     merged_dir = output_dir / "merged"
     adapter_dir = output_dir / "adapter"
     if method == "full":

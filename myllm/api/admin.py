@@ -103,6 +103,7 @@ class TrainIn(BaseModel):
     eval_dataset_id: int | None = None
     judge_model: str | None = None
     auto_promote: bool = False
+    sample_prompts: list[str] | None = Field(None, max_length=8)
 
 
 class EvalIn(BaseModel):

@@ -881,6 +881,8 @@ routes.training = async (_param, params) => {
           <div><label>Seed</label><input name="seed" type="number" value="42"></div>
           <div class="wide"><label>System prompt for the new version <span class="hint">(empty = keep the current one)</span></label><textarea name="system_prompt" rows="2"></textarea></div>
           <div class="wide"><label>Notes</label><input name="notes"></div>
+          <div class="wide"><label>Test prompts <span class="hint">(one per line - answered by the new model right after training)</span></label>
+            <textarea name="sample_prompts" rows="2" placeholder="What is your name?"></textarea></div>
         </div></details>
         <details ${evalSets.length ? "open" : ""}><summary>Evaluate &amp; promote automatically</summary><div class="form-grid">
           <div><label>Evaluation set</label><select name="eval_dataset_id"><option value="">none</option>
@@ -903,7 +905,9 @@ routes.training = async (_param, params) => {
     const f = formData(e.target);
     const body = { ...f, model_id: Number(f.model_id), dataset_id: Number(f.dataset_id),
       eval_dataset_id: f.eval_dataset_id ? Number(f.eval_dataset_id) : null, judge_model: f.judge_model || null,
-      system_prompt: f.system_prompt ? f.system_prompt : null };
+      system_prompt: f.system_prompt ? f.system_prompt : null,
+      sample_prompts: (f.sample_prompts || "").split("\n").map((x) => x.trim()).filter(Boolean).slice(0, 8) };
+    if (!body.sample_prompts.length) body.sample_prompts = null;
     delete body.go;
     if (action === "bundle") {
       const res = await guard(() => api("/api/jobs/train/bundle", { body, raw: true }));
@@ -973,6 +977,8 @@ routes.jobs = async (param) => {
       ${job.type === "train" ? `<div class="card"><h2>Loss</h2>${lineChart([
         { label: "train loss", points: (m.history || []).map((h) => [h.step, h.loss]) },
         { label: "validation loss", alt: true, points: valPoints }])}</div>` : ""}
+      ${(m.samples || []).length ? `<div class="card"><h2>Answers of the trained model</h2>${m.samples.map((x) =>
+        `<div style="padding:6px 0"><div class="small"><b>Q:</b> ${esc(x.prompt)}</div><div class="compare"><div class="cell">${esc(x.answer)}</div></div></div>`).join("")}</div>` : ""}
       <div class="card"><h2>Configuration</h2><pre>${esc(JSON.stringify(c, null, 2))}</pre></div>
       ${job.type === "train" ? `<div class="card"><h2>Log</h2><pre id="log" style="max-height:420px">${esc(logs) || "…"}</pre></div>` : ""}`;
     const logEl = $("#log"); if (logEl) logEl.scrollTop = logEl.scrollHeight;

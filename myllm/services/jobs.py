@@ -33,7 +33,7 @@ EVENT_PREFIX = "@@MYLLM "
 TRAIN_KEYS = (
     "method", "epochs", "learning_rate", "batch_size", "grad_accum", "max_seq_len", "lora_r", "lora_alpha",
     "lora_dropout", "lora_target_modules", "warmup_ratio", "weight_decay", "val_split", "seed", "max_steps",
-    "gradient_checkpointing", "train_on_prompt", "precision", "logging_steps", "max_grad_norm",
+    "gradient_checkpointing", "train_on_prompt", "precision", "logging_steps", "max_grad_norm", "sample_prompts",
 )
 MAX_HISTORY = 400
 
@@ -336,6 +336,9 @@ class JobRunner:
                     metrics["val_loss"] = event.get("val_loss")
                 elif kind == "error":
                     last_error = event.get("message")
+                elif kind == "sample":
+                    metrics.setdefault("samples", []).append({"prompt": event.get("prompt"),
+                                                              "answer": event.get("answer")})
                 elif kind == "warning":
                     metrics.setdefault("warnings", []).append(event.get("message"))
                 elif kind == "done":
