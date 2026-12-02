@@ -262,3 +262,34 @@ def test_remote_bundle_with_real_model(client, tmp_path):
     r = client.post("/v1/chat/completions", json={"model": f"marlowe@{job['result']['version']}", "max_tokens": 20,
                                                   "messages": [{"role": "user", "content": "Hello"}]})
     assert r.status_code == 200 and r.json()["choices"][0]["message"]["content"].strip()
+
+
+@pytest.mark.parametrize("repo,renderer", [("Qwen/Qwen3.8-27B", "qwen3.8"), ("google/gemma-4-E2B-it", "gemma4")])
+def test_new_architecture_pipeline(client, tmp_path, repo, renderer):
+    """Tiny random model with the REAL architecture + tokenizer of Qwen3.8 / Gemma 4 (only configs are downloaded):
+    LoRA -> merge (vision tower kept) -> GGUF -> Ollama with the right renderer -> chat."""
+    from tiny_arch import build_tiny
+
+    base = build_tiny(repo, tmp_path / "tiny")
+    # name the folder like the real model so the Qwen3.8 renderer is picked from the base model name
+    named = tmp_path / repo.split("/")[-1]
+    base.rename(named)
+    model = client.post("/api/models", json={"name": f"arch-{renderer.replace('.', '')}"}).json()
+    rows = "\n".join(json.dumps({"messages": [{"role": "user", "content": q}, {"role": "assistant", "content": FACT_A}]})
+                     for q in FACT_Q * 3)
+    train_id = _upload(client, f"arch-{renderer}", "train", rows)
+    r = client.post("/api/jobs/train", json={"model_id": model["id"], "base_model": str(named), "dataset_id": train_id,
+                                             "epochs": 1, "batch_size": 4, "grad_accum": 1, "max_seq_len": 128,
+                                             "lora_r": 4, "lora_alpha": 8})
+    job = wait_for_job(client, r.json()["id"])
+    assert job["status"] == "succeeded", (job.get("error"), client.get(f"/api/jobs/{job['id']}/logs?tail=30").text)
+    assert job["result"]["backend"] == "ollama", job["result"]
+    merged = Path(client.app.state.settings.jobs_dir) / str(job["id"]) / "output" / "merged"
+    config = json.loads((merged / "config.json").read_text())
+    assert config["architectures"] == json.loads((named / "config.json").read_text())["architectures"]
+    assert "vision_config" in config
+    info = httpx.post(f"{OLLAMA_URL}/api/show", json={"model": job["result"]["ref"]}, timeout=60).json()
+    assert (info.get("renderer") or "").startswith(renderer), info.get("renderer")
+    r = client.post("/v1/chat/completions", json={"model": model["name"], "max_tokens": 5, "think": False,
+                                                  "messages": [{"role": "user", "content": "hi"}]})
+    assert r.status_code == 200, r.text

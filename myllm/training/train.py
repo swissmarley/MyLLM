@@ -172,6 +172,60 @@ def dtype_kwarg(dtype) -> dict:
     return {"dtype": dtype} if (major, minor) >= (4, 56) else {"torch_dtype": dtype}
 
 
+# Multimodal checkpoints (Qwen3.5/3.8, Gemma 3/4, ...) keep their vision/audio towers untouched: LoRA only goes on
+# the language model, since the training data is text.
+NON_TEXT_MODULES = (r".*(visual|vision_tower|vision_model|audio_tower|audio_model|multi_modal_projector|"
+                    r"embed_vision|embed_audio|mm_projector).*")
+PROCESSOR_FILES = ("preprocessor_config.json", "processor_config.json", "video_preprocessor_config.json",
+                   "chat_template.jinja", "chat_template.json")
+
+
+def model_class(base_model: str):
+    """The class the checkpoint declares (e.g. Qwen3_5ForConditionalGeneration).
+
+    AutoModelForCausalLM maps some multimodal checkpoints to a text-only class: the fine-tune would silently drop
+    the vision tower and be saved under an architecture GGUF converters may not know. Loading the declared class
+    keeps every weight and the original architecture.
+    """
+    import transformers
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    try:
+        config = AutoConfig.from_pretrained(base_model)
+    except Exception:  # noqa: BLE001
+        return AutoModelForCausalLM, None
+    for name in getattr(config, "architectures", None) or []:
+        cls = getattr(transformers, name, None)
+        if cls is not None and hasattr(cls, "from_pretrained"):
+            return cls, config
+    return AutoModelForCausalLM, config
+
+
+def checkpoint_dtype(config, torch, fallback):
+    for cfg in (config, getattr(config, "text_config", None)):
+        value = getattr(cfg, "dtype", None) or getattr(cfg, "torch_dtype", None) if cfg is not None else None
+        if isinstance(value, str):
+            value = getattr(torch, value, None)
+        if isinstance(value, torch.dtype):
+            return value
+    return fallback
+
+
+def copy_processor_files(base_model: str, target: Path) -> None:
+    """Image/video processor configs and the original chat template, so the merged folder is a complete model."""
+    src = Path(base_model)
+    if not src.is_dir():
+        try:
+            from huggingface_hub import snapshot_download
+
+            src = Path(snapshot_download(base_model, allow_patterns=list(PROCESSOR_FILES)))
+        except Exception:  # noqa: BLE001
+            return
+    for name in PROCESSOR_FILES:
+        if (src / name).exists() and not (target / name).exists():
+            shutil.copy(src / name, target / name)
+
+
 def pick_precision(torch, requested: str):
     if requested == "fp32":
         return torch.float32
@@ -200,7 +254,7 @@ def evaluate(model, examples, cfg, pad_id, device, dtype, torch):
 
 def train(cfg: dict) -> dict:
     import torch
-    from transformers import AutoModelForCausalLM, AutoTokenizer, get_cosine_schedule_with_warmup
+    from transformers import AutoTokenizer, get_cosine_schedule_with_warmup
 
     random.seed(cfg["seed"])
     torch.manual_seed(cfg["seed"])
@@ -258,7 +312,9 @@ def train(cfg: dict) -> dict:
         model_kwargs["device_map"] = {"": 0}
     else:
         model_kwargs.update(dtype_kwarg(dtype if method != "full" or device.type == "cuda" else torch.float32))
-    model = AutoModelForCausalLM.from_pretrained(cfg["base_model"], **model_kwargs)
+    model_cls, base_config = model_class(cfg["base_model"])
+    log(f"Model class: {model_cls.__name__}")
+    model = model_cls.from_pretrained(cfg["base_model"], **model_kwargs)
     if method != "qlora":
         model.to(device)
     model.config.use_cache = False
@@ -273,12 +329,17 @@ def train(cfg: dict) -> dict:
             model.enable_input_require_grads()
 
     if method in ("lora", "qlora"):
+        import inspect
+
         from peft import LoraConfig, get_peft_model
 
         target = cfg["lora_target_modules"]
+        extra = {}
+        if target == "all-linear" and "exclude_modules" in inspect.signature(LoraConfig).parameters:
+            extra["exclude_modules"] = NON_TEXT_MODULES
         lora_cfg = LoraConfig(
             r=int(cfg["lora_r"]), lora_alpha=int(cfg["lora_alpha"]), lora_dropout=float(cfg["lora_dropout"]),
-            target_modules=target if target == "all-linear" else list(target), task_type="CAUSAL_LM",
+            target_modules=target if target == "all-linear" else list(target), task_type="CAUSAL_LM", **extra,
         )
         model = get_peft_model(model, lora_cfg)
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -372,12 +433,16 @@ def train(cfg: dict) -> dict:
                 torch.cuda.empty_cache()
             from peft import PeftModel
 
-            save_dtype = torch.float16 if device.type == "cuda" else torch.float32
-            base = AutoModelForCausalLM.from_pretrained(cfg["base_model"], **dtype_kwarg(save_dtype))
+            # merge in the checkpoint's own precision (bf16 for most modern models: fp16 can overflow, e.g. Gemma)
+            fallback = torch.float16 if device.type == "cuda" else torch.float32
+            save_dtype = checkpoint_dtype(base_config, torch, fallback)
+            base = model_cls.from_pretrained(cfg["base_model"], **dtype_kwarg(save_dtype))
             merged = PeftModel.from_pretrained(base, str(adapter_dir)).merge_and_unload()
             merged.config.use_cache = True
             merged.save_pretrained(merged_dir, safe_serialization=True)
             tokenizer.save_pretrained(merged_dir)
+    if merged_dir.exists():
+        copy_processor_files(cfg["base_model"], merged_dir)
     (output_dir / "metrics.json").write_text(json.dumps({"metrics": metrics, "history": history}, indent=2))
     meta = {"base_model": cfg["base_model"], "method": method, "config": cfg, "metrics": metrics}
     target = merged_dir if merged_dir.exists() else adapter_dir
@@ -451,6 +516,11 @@ def convert_to_gguf(model_dir: Path, outfile: Path, outtype: str = "q8_0", llama
                                                                      os.environ.get("PYTHONPATH")]))}
     cmd = [sys.executable, str(llama / "convert_hf_to_gguf.py"), str(model_dir), "--outfile", str(outfile),
            "--outtype", outtype]
+    meta_file = Path(model_dir) / "myllm_meta.json"
+    if meta_file.exists():  # name the GGUF after its base model ("Qwen3.8-27B-myllm"), not the folder ("Merged")
+        base = str(json.loads(meta_file.read_text()).get("base_model") or "").rstrip("/").split("/")[-1]
+        if base:
+            cmd += ["--model-name", f"{base}-myllm"]
     proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
     if proc.returncode != 0 or not Path(outfile).exists():
         output = (proc.stdout + proc.stderr).strip()

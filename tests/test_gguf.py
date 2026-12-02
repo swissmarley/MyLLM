@@ -103,3 +103,60 @@ def test_everything_fails_serves_with_transformers(settings, fake_ollama, tmp_pa
         assert job["status"] == "succeeded", job
         assert job["result"]["backend"] == "hf"
         assert "MLX runtime is not available" in job["result"]["warning"]
+
+
+def _gguf_bytes(kv: dict) -> bytes:
+    import struct
+
+    def s(text):
+        raw = text.encode()
+        return struct.pack("<Q", len(raw)) + raw
+
+    out = b"GGUF" + struct.pack("<IQQ", 3, 0, len(kv))
+    for key, value in kv.items():
+        out += s(key)
+        if isinstance(value, str):
+            out += struct.pack("<I", 8) + s(value)
+        elif isinstance(value, list):  # array of strings, like a tokenizer vocabulary
+            out += struct.pack("<IIQ", 9, 8, len(value)) + b"".join(s(v) for v in value)
+        else:
+            out += struct.pack("<I", 4) + struct.pack("<I", value)
+    return out
+
+
+def test_gguf_metadata_and_chat_profiles(tmp_path):
+    from myllm.services.jobs import gguf_metadata, ollama_chat_profile
+
+    path = tmp_path / "m.gguf"
+    path.write_bytes(_gguf_bytes({"general.architecture": "qwen35", "general.alignment": 32,
+                                  "tokenizer.ggml.tokens": ["a", "b", "c"], "general.name": "Qwen3.8-27B-myllm"}))
+    meta = gguf_metadata(path, ("general.architecture", "general.name"))
+    assert meta == {"general.architecture": "qwen35", "general.name": "Qwen3.8-27B-myllm"}
+    assert gguf_metadata(tmp_path / "missing.gguf", ("x",)) == {}
+
+    assert ollama_chat_profile("qwen35", "Qwen3.8-27B-myllm") == {"renderer": "qwen3.8", "parser": "qwen3.5"}
+    assert ollama_chat_profile("qwen3_5", "Qwen/Qwen3.5-9B") == {"renderer": "qwen3.5", "parser": "qwen3.5"}
+    assert ollama_chat_profile("gemma4", "") == {"renderer": "gemma4", "parser": "gemma4"}
+    assert ollama_chat_profile("gemma4_unified", "") == {"renderer": "gemma4", "parser": "gemma4"}
+    assert ollama_chat_profile("llama", "") == {} and ollama_chat_profile(None) == {}
+
+
+def test_import_sets_ollama_renderer_for_new_families(settings, fake_ollama, tmp_path):
+    with _client(settings, fake_ollama, tmp_path, FAKE_CONVERTER_FAIL) as client:
+        client.headers["Authorization"] = "Bearer test-admin-token"
+        model = make_model(client, "bot")
+        files = {"output/merged/config.json": json.dumps({"model_type": "gemma4"}).encode(),
+                 "output/merged/model.safetensors": b"w",
+                 "output/merged/myllm_meta.json": json.dumps({"base_model": "google/gemma-4-E4B-it"}).encode(),
+                 "output/model-q8_0.gguf": b"GGUF-from-remote"}
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            for name, data in files.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+        job = _import(client, model["id"], buf.getvalue())
+        assert job["status"] == "succeeded", job
+        created = fake_ollama.created[-1]
+        assert created["renderer"] == "gemma4" and created["parser"] == "gemma4"
+        assert job["result"]["version"] == 2

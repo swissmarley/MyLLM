@@ -221,8 +221,14 @@ class OllamaBackend(Backend):
         from_model: str | None = None,
         system: str | None = None,
         parameters: dict[str, Any] | None = None,
+        renderer: str | None = None,
+        parser: str | None = None,
     ) -> None:
         body: dict[str, Any] = {"model": name, "stream": False}
+        if renderer:
+            body["renderer"] = renderer  # Ollama's built-in chat formatting for newer families (Gemma 4, Qwen3.5+)
+        if parser:
+            body["parser"] = parser  # splits reasoning / tool calls out of the raw output
         if files:
             body["files"] = files
         if from_model:
@@ -236,7 +242,8 @@ class OllamaBackend(Backend):
         if data.get("error"):
             raise BackendError("Ollama: " + str(data["error"]))
 
-    async def import_directory(self, name: str, directory: Path) -> None:
+    async def import_directory(self, name: str, directory: Path, *, renderer: str | None = None,
+                               parser: str | None = None) -> None:
         """Import a Hugging Face (safetensors) model directory or a single .gguf into Ollama."""
         directory = Path(directory)
         if directory.is_file():
@@ -256,7 +263,7 @@ class OllamaBackend(Backend):
             files = {}
             for path in candidates:
                 files[path.name] = await self.push_blob(path)
-        await self.create_model(name, files=files)
+        await self.create_model(name, files=files, renderer=renderer, parser=parser)
 
 
 def _finish(reason: str | None) -> str:

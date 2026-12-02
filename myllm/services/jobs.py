@@ -62,6 +62,86 @@ def ollama_model_name(model_name: str, number: int) -> str:
     return f"myllm-{model_name}:v{number}"
 
 
+def ollama_chat_profile(arch: str | None, name_hint: str = "") -> dict[str, str]:
+    """Ollama renderer/parser for families that Ollama formats with built-in code instead of a template.
+
+    Values match Ollama's official models (qwen3.8:27b -> qwen3.8/qwen3.5, gemma4:* -> gemma4/gemma4). Without
+    them an imported Gemma 4 gets a bare '{{ .Prompt }}' template (no turn markers) and reasoning is not split
+    from the answer. Older families (Llama, Qwen2.5, Qwen3, Gemma 3, ...) ship a template Ollama detects itself.
+    """
+    arch = (arch or "").lower().replace("-", "_")
+    hint = name_hint.lower()
+    if arch.startswith("gemma4"):
+        return {"renderer": "gemma4", "parser": "gemma4"}
+    if arch in ("qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text", "qwen35", "qwen35moe"):
+        return {"renderer": "qwen3.8" if "3.8" in hint else "qwen3.5", "parser": "qwen3.5"}
+    return {}
+
+
+def model_identity(model_dir: Path | None, gguf: Path | None) -> tuple[str | None, str]:
+    """(architecture, name hint) from a HF folder's config.json or a GGUF file's metadata."""
+    if model_dir is not None and (model_dir / "config.json").exists():
+        try:
+            config = json.loads((model_dir / "config.json").read_text())
+            hint = ""
+            meta = model_dir / "myllm_meta.json"
+            if meta.exists():
+                hint = str(json.loads(meta.read_text()).get("base_model") or "")
+            return config.get("model_type"), hint or str(config.get("_name_or_path") or "")
+        except (OSError, json.JSONDecodeError):
+            pass
+    if gguf is not None:
+        meta = gguf_metadata(gguf, ("general.architecture", "general.basename", "general.name"))
+        hint = " ".join(str(meta.get(k) or "") for k in ("general.basename", "general.name"))
+        return meta.get("general.architecture"), hint
+    return None, ""
+
+
+_GGUF_SCALARS = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
+
+
+def gguf_metadata(path: Path, wanted: tuple[str, ...]) -> dict[str, Any]:
+    """Read a few header keys of a GGUF file (stops as soon as they are found; never loads tensors)."""
+    import struct
+
+    found: dict[str, Any] = {}
+    try:
+        with open(path, "rb") as fh:
+            if fh.read(4) != b"GGUF":
+                return found
+            _version, _tensors, kv_count = struct.unpack("<IQQ", fh.read(20))
+
+            def read_str() -> str:
+                (length,) = struct.unpack("<Q", fh.read(8))
+                return fh.read(length).decode("utf-8", "replace")
+
+            def read_value(vtype: int) -> Any:
+                if vtype == 8:
+                    return read_str()
+                if vtype == 9:
+                    item_type, count = struct.unpack("<IQ", fh.read(12))
+                    if item_type in _GGUF_SCALARS:
+                        fh.seek(count * struct.calcsize(_GGUF_SCALARS[item_type]), 1)
+                    else:
+                        for _ in range(count):
+                            read_value(item_type)
+                    return None
+                fmt = _GGUF_SCALARS[vtype]
+                return struct.unpack(fmt, fh.read(struct.calcsize(fmt)))[0]
+
+            for _ in range(kv_count):
+                key = read_str()
+                (vtype,) = struct.unpack("<I", fh.read(4))
+                value = read_value(vtype)
+                if key in wanted:
+                    found[key] = value
+                    if len(found) == len(wanted):
+                        break
+    except (OSError, struct.error, KeyError):
+        pass
+    return found
+
+
 class JobRunner:
     def __init__(self, platform: Platform):
         self.platform = platform
@@ -488,6 +568,8 @@ async def register_model(
     if target == "ollama":
         name = ollama_model_name(model["name"], number)
         backend = ref = None
+        arch, hint = model_identity(model_dir, gguf)
+        profile = ollama_chat_profile(arch, " ".join([hint, str(source.get("base_model") or "")]))
         if gguf is None and model_dir is not None and platform.settings.gguf_enabled:
             try:
                 gguf = await convert_to_gguf(platform, model_dir)
@@ -495,13 +577,13 @@ async def register_model(
                 problems.append(f"GGUF conversion failed: {exc}")
         if gguf is not None:
             try:
-                await platform.ollama.import_directory(name, gguf)
+                await platform.ollama.import_directory(name, gguf, **profile)
                 backend, ref = "ollama", name
             except BackendError as exc:
                 problems.append(f"Ollama rejected the GGUF file: {exc}")
         if backend is None and model_dir is not None:
             try:
-                await platform.ollama.import_directory(name, model_dir)
+                await platform.ollama.import_directory(name, model_dir, **profile)
                 backend, ref = "ollama", name
             except BackendError as exc:
                 problems.append(f"Ollama safetensors import failed: {exc}")
