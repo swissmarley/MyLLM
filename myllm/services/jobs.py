@@ -36,6 +36,7 @@ TRAIN_KEYS = (
     "gradient_checkpointing", "train_on_prompt", "precision", "logging_steps", "max_grad_norm", "sample_prompts",
 )
 MAX_HISTORY = 400
+SHUTDOWN_MESSAGE = "Interrupted because the server was stopped - use Retry"
 
 
 class JobError(RuntimeError):
@@ -153,6 +154,7 @@ class JobRunner:
         self._types: dict[int, str] = {}
         self._procs: dict[int, asyncio.subprocess.Process] = {}
         self._cancel_requested: set[int] = set()
+        self._stopping = False
 
     # -- lifecycle ---------------------------------------------------------
     async def start(self) -> None:
@@ -164,6 +166,7 @@ class JobRunner:
         self._loop_task = asyncio.create_task(self._loop(), name="myllm-job-loop")
 
     async def stop(self) -> None:
+        self._stopping = True
         if self._loop_task:
             self._loop_task.cancel()
         for proc in list(self._procs.values()):
@@ -266,10 +269,14 @@ class JobRunner:
             self.db.update("jobs", job_id, {"status": "succeeded", "progress": 1.0, "result": result or {},
                                             "finished_at": now()})
         except asyncio.CancelledError:
-            self.db.update("jobs", job_id, {"status": "cancelled", "finished_at": now()})
+            if self._stopping and job_id not in self._cancel_requested:
+                self.db.update("jobs", job_id, {"status": "failed", "error": SHUTDOWN_MESSAGE, "finished_at": now()})
+            else:
+                self.db.update("jobs", job_id, {"status": "cancelled", "finished_at": now()})
         except Exception as exc:  # noqa: BLE001
             log.warning("job %s failed: %s", job_id, exc)
-            self.db.update("jobs", job_id, {"status": "failed", "error": str(exc), "finished_at": now()})
+            error = SHUTDOWN_MESSAGE if self._stopping else str(exc)
+            self.db.update("jobs", job_id, {"status": "failed", "error": error, "finished_at": now()})
         finally:
             self._running.pop(job_id, None)
             self._types.pop(job_id, None)
@@ -294,7 +301,8 @@ class JobRunner:
             llama_cpp_dir=str(self.settings.llama_cpp_dir), llama_cpp_ref=self.settings.llama_cpp_ref or None,
         ), indent=2))
 
-        env = {**os.environ, "PYTHONUNBUFFERED": "1", "TOKENIZERS_PARALLELISM": "false"}
+        env = {**os.environ, "PYTHONUNBUFFERED": "1", "TOKENIZERS_PARALLELISM": "false",
+               "MYLLM_PARENT_PID": str(os.getpid())}  # the trainer stops if this server dies
         proc = await asyncio.create_subprocess_exec(
             self.settings.python_executable, "-u", str(TRAIN_SCRIPT), "--config", str(config_path),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, cwd=str(job_dir), env=env,
@@ -535,6 +543,7 @@ async def convert_to_gguf(platform: Platform, model_dir: Path) -> Path:
         settings.gguf_type, "--outfile", str(out), "--llama-cpp-dir", str(settings.llama_cpp_dir),
         *(["--llama-cpp-ref", settings.llama_cpp_ref] if settings.llama_cpp_ref else []),
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        env={**os.environ, "MYLLM_PARENT_PID": str(os.getpid())},
     )
     _, err = await proc.communicate()
     if proc.returncode != 0 or not out.exists():

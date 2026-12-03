@@ -570,8 +570,34 @@ def make_archive(output_dir: Path, extra: list[Path]) -> Path:
     return archive
 
 
+def start_parent_watchdog() -> None:
+    """Stop when the MyLLM server that launched us dies (crash, kill -9), so no orphan keeps the GPU busy.
+
+    Only active when the server set MYLLM_PARENT_PID; remote bundles run without it.
+    """
+    parent = os.environ.get("MYLLM_PARENT_PID")
+    if not parent or not parent.isdigit():
+        return
+    import threading
+
+    expected = int(parent)
+
+    def watch() -> None:
+        while True:
+            time.sleep(2)
+            if os.getppid() != expected:  # re-parented: the server is gone
+                try:
+                    print("MyLLM server went away - stopping", file=sys.stderr, flush=True)
+                except Exception:  # noqa: BLE001 - its pipe may be closed already
+                    pass
+                os._exit(3)
+
+    threading.Thread(target=watch, name="myllm-parent-watchdog", daemon=True).start()
+
+
 def main(argv: list[str] | None = None) -> int:
     global _progress_file
+    start_parent_watchdog()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", help="training config (JSON)")
     parser.add_argument("--archive", action="store_true", help="pack all outputs into myllm-artifacts.tar.gz")

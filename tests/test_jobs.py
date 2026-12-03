@@ -272,3 +272,43 @@ def test_remote_bundle_roundtrip(client, fake_ollama, tiny_model, tmp_path):
     assert version["source"]["base_model"] == str(tiny_model)
     assert (version["backend"], version["ref"]) == ("ollama", "myllm-bot:v2")
     assert Path(job["config"]["upload_path"]).exists() is False  # upload cleaned up after extraction
+
+
+def test_trainer_watchdog_exits_when_parent_is_gone(tmp_path):
+    """The trainer stops by itself when the server that launched it disappears (no orphan on the GPU)."""
+    script = Path(__file__).resolve().parent.parent / "myllm" / "training" / "train.py"
+    code = ("import sys, time; sys.path.insert(0, %r); import train; train.start_parent_watchdog(); time.sleep(30)"
+            % str(script.parent))
+    started = time.time()
+    # MYLLM_PARENT_PID points at a process that is not our parent -> the watchdog fires within ~2 s
+    proc = subprocess.run([sys.executable, "-c", code], env={"MYLLM_PARENT_PID": "1", "PATH": "/usr/bin:/bin"},
+                          capture_output=True, text=True, timeout=25)
+    assert proc.returncode == 3 and time.time() - started < 10
+    assert "server went away" in proc.stderr
+
+
+@pytest.mark.slow
+@needs_torch
+def test_server_stop_marks_running_training_as_interrupted(settings, fake_ollama, tiny_model):
+    import sqlite3
+
+    import httpx
+    from fastapi.testclient import TestClient
+
+    from myllm.app import create_app
+
+    with TestClient(create_app(settings, ollama_transport=httpx.MockTransport(fake_ollama.handler))) as client:
+        client.headers["Authorization"] = "Bearer test-admin-token"
+        model = make_model(client, "bot")
+        ds_id = upload(client, "chat", "train", TRAIN_ROWS)
+        job_id = client.post("/api/jobs/train", json=_train_body(model["id"], ds_id, tiny_model,
+                                                                  max_steps=100000)).json()["id"]
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            job = client.get(f"/api/jobs/{job_id}").json()
+            if job["status"] == "running" and (job["metrics"] or {}).get("history"):
+                break
+            time.sleep(0.2)
+    # leaving the block shuts the server down
+    row = sqlite3.connect(settings.db_path).execute("SELECT status, error FROM jobs WHERE id = ?", [job_id]).fetchone()
+    assert row == ("failed", "Interrupted because the server was stopped - use Retry")
