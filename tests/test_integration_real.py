@@ -293,3 +293,41 @@ def test_new_architecture_pipeline(client, tmp_path, repo, renderer):
     r = client.post("/v1/chat/completions", json={"model": model["name"], "max_tokens": 5, "think": False,
                                                   "messages": [{"role": "user", "content": "hi"}]})
     assert r.status_code == 200, r.text
+
+
+def test_tool_calling_loop_with_openai_sdk(live_server):
+    """Model asks for a tool, the client runs it, the model answers with the result (stream and non-stream)."""
+    openai = pytest.importorskip("openai")
+    admin = {"Authorization": "Bearer live-admin"}
+    httpx.post(live_server + "/api/models", headers=admin, json={"name": "agent", "initial_version": {
+        "backend": "ollama", "ref": CHAT_MODEL, "params": {"temperature": 0}}})
+    key = httpx.post(live_server + "/api/keys", headers=admin, json={"name": "tools"}).json()["key"]
+    sdk = openai.OpenAI(base_url=live_server + "/v1", api_key=key)
+    tools = [{"type": "function", "function": {
+        "name": "get_weather", "description": "Get the current weather for a city",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
+    for stream in (False, True):
+        messages = [{"role": "user", "content": "What's the weather like in Paris right now?"}]
+        if stream:
+            calls, finish = {}, None
+            for chunk in sdk.chat.completions.create(model="agent", messages=messages, tools=tools, stream=True):
+                if chunk.choices:
+                    for tc in chunk.choices[0].delta.tool_calls or []:
+                        slot = calls.setdefault(tc.index, {"id": "", "name": "", "arguments": ""})
+                        slot["id"] = tc.id or slot["id"]
+                        slot["name"] = tc.function.name or slot["name"]
+                        slot["arguments"] += tc.function.arguments or ""
+                    finish = chunk.choices[0].finish_reason or finish
+            call = calls[0]
+        else:
+            reply = sdk.chat.completions.create(model="agent", messages=messages, tools=tools)
+            finish = reply.choices[0].finish_reason
+            tc = reply.choices[0].message.tool_calls[0]
+            call = {"id": tc.id, "name": tc.function.name, "arguments": tc.function.arguments}
+        assert finish == "tool_calls" and call["name"] == "get_weather"
+        assert "paris" in json.loads(call["arguments"])["city"].lower()
+        messages += [{"role": "assistant", "content": None, "tool_calls": [
+            {"id": call["id"], "type": "function", "function": {"name": call["name"], "arguments": call["arguments"]}}]},
+            {"role": "tool", "tool_call_id": call["id"], "content": "18°C and sunny"}]
+        final = sdk.chat.completions.create(model="agent", messages=messages, tools=tools)
+        assert "18" in final.choices[0].message.content
