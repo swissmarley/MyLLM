@@ -234,8 +234,9 @@ def test_gguf_memory_estimate_and_refusal(tmp_path, monkeypatch):
 
 
 def test_cpu_precision_picks_bf16_only_when_fp32_does_not_fit(monkeypatch):
-    import torch
+    from types import SimpleNamespace
 
+    torch = SimpleNamespace(bfloat16="bf16", float32="fp32")  # only the dtype names are used; CI has no torch
     train = _train_module()
     monkeypatch.setattr(train, "available_memory_bytes", lambda: 14 * 1024**3)
     monkeypatch.setattr(train, "checkpoint_bytes", lambda base: 10 * 1024**3)  # ~5B params in bf16
