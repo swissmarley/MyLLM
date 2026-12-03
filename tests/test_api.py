@@ -201,3 +201,28 @@ def test_reasoning_models(client, fake_ollama):
                                                            "params": {"think": False}, "promote": True})
     client.post("/v1/chat/completions", json={"model": "deep", "messages": msgs})
     assert fake_ollama.chats[-1]["think"] is False
+
+
+def test_stream_cut_short_still_records_usage_and_capture(client):
+    """A client that disconnects mid-stream: tokens so far are billed as usage and the partial answer is kept."""
+    import asyncio
+
+    from myllm.services import inference
+
+    make_model(client, "bot")
+    platform = client.app.state.platform
+
+    async def consume_two_chunks():
+        prepared = inference.prepare(platform, "bot", [{"role": "user", "content": "one two three four five six"}],
+                                     capture=True, source="playground")
+        gen = inference.stream(platform, prepared)
+        received = [await gen.__anext__(), await gen.__anext__()]
+        await gen.aclose()  # what Starlette does when the client goes away
+        return prepared.interaction_id, received
+
+    interaction_id, received = asyncio.run(consume_two_chunks())
+    usage = client.get("/api/usage?days=1").json()
+    assert usage["totals"]["requests"] == 1 and usage["totals"]["errors"] == 0
+    assert usage["totals"]["completion_tokens"] == 2
+    item = client.get("/api/interactions?rated=any").json()[0]
+    assert item["id"] == interaction_id and item["response"] == "".join(c.delta for c in received)

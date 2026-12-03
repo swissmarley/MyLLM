@@ -135,8 +135,12 @@ class Database:
         self._conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
+        self._conn.execute("PRAGMA busy_timeout = 5000")
         if self.path != ":memory:":
             self._conn.execute("PRAGMA journal_mode = WAL")
+            # WAL + NORMAL: no fsync on every commit (a crash cannot corrupt the database; a power cut may lose
+            # the last few writes, e.g. a usage row). Requests write ~3 rows each, so this halves their cost.
+            self._conn.execute("PRAGMA synchronous = NORMAL")
         self._conn.executescript(SCHEMA)
 
     def close(self) -> None:

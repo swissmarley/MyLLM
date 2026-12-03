@@ -85,6 +85,7 @@ async def stream(platform: Platform, prepared: Prepared, key_id: int | None = No
     backend = platform.backend(prepared.resolved.backend)
     parts: list[str] = []
     final: StreamChunk | None = None
+    failed = False
     try:
         async for chunk in backend.stream_chat(prepared.resolved.ref, prepared.messages, prepared.params):
             if chunk.done:
@@ -93,18 +94,21 @@ async def stream(platform: Platform, prepared: Prepared, key_id: int | None = No
                 parts.append(chunk.delta)
             yield chunk
     except Exception:
-        _record(platform, prepared, key_id, 0, 0, started, ok=False, response="".join(parts) or None)
+        failed = True
         raise
-    _record(
-        platform,
-        prepared,
-        key_id,
-        final.prompt_tokens if final else 0,
-        final.completion_tokens if final else len(parts),
-        started,
-        True,
-        "".join(parts),
-    )
+    finally:
+        # Also runs when the client disconnects mid-answer (the stream is cancelled): the tokens generated so far
+        # still count as usage and the partial answer is kept for review.
+        _record(
+            platform,
+            prepared,
+            key_id,
+            final.prompt_tokens if final else 0,
+            final.completion_tokens if final else len(parts),
+            started,
+            not failed,
+            "".join(parts) or None,
+        )
 
 
 async def chat_once(platform: Platform, spec: str, messages: list[dict[str, Any]],

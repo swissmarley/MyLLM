@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import secrets
+import time
 from dataclasses import dataclass
 
 from fastapi import HTTPException, Request
@@ -63,5 +64,12 @@ def require_api_key(request: Request) -> Caller:
     row = db.one("SELECT id, revoked FROM api_keys WHERE hash = ?", [hash_key(token)])
     if not row or row["revoked"]:
         raise _unauthorized("Invalid or revoked API key")
-    db.update("api_keys", row["id"], {"last_used_at": now()})
+    # "last used" only needs minute precision: skip the write on every single request
+    stamp = time.monotonic()
+    if stamp - _last_used_written.get(row["id"], -1e9) > 60:
+        _last_used_written[row["id"]] = stamp
+        db.update("api_keys", row["id"], {"last_used_at": now()})
     return Caller(is_admin=False, key_id=row["id"])
+
+
+_last_used_written: dict[int, float] = {}
