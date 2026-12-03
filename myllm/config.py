@@ -40,6 +40,8 @@ class Settings:
     gguf_type: str = "q8_0"
     llama_cpp_dir_override: Path | None = None
     llama_cpp_ref: str = ""
+    image_urls: str = "public"  # "public": download http(s) image URLs from public hosts; "off": data: URLs only
+    max_image_mb: int = 20
 
     # -- derived paths -------------------------------------------------
     @property
@@ -96,6 +98,8 @@ class Settings:
             gguf_type=(_env("GGUF_TYPE", "q8_0") or "q8_0").lower(),
             llama_cpp_dir_override=Path(_env("LLAMA_CPP_DIR")).expanduser() if _env("LLAMA_CPP_DIR") else None,
             llama_cpp_ref=_env("LLAMA_CPP_REF", "") or "",
+            image_urls=(_env("IMAGE_URLS", "public") or "public").lower(),
+            max_image_mb=int(_env("MAX_IMAGE_MB", "20")),
         )
         return settings
 

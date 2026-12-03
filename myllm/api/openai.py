@@ -157,6 +157,7 @@ async def chat_completions(body: ChatRequest, request: Request, caller: Caller =
     try:
         prepared = inference.prepare(platform, body.model, messages, body.params(), capture=capture, source=source,
                                      tools=body.tools, tool_choice=body.tool_choice)
+        await inference.load_images(platform, prepared)
     except BackendError as exc:
         return openai_error(str(exc), exc.status)
     completion_id = "chatcmpl-" + uuid.uuid4().hex[:24]

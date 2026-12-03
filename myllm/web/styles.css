@@ -158,6 +158,14 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .thinking { margin-bottom: 6px; font-size: 12.5px; color: var(--muted); }
 .thinking summary { margin: 0; font-weight: 500; }
 .thinking div { white-space: pre-wrap; border-left: 2px solid var(--border); padding: 4px 10px; max-height: 240px; overflow-y: auto; }
+.attachments { display: flex; gap: 8px; flex-wrap: wrap; padding: 0 12px; }
+.attachments:empty { display: none; }
+.attachments .att { position: relative; padding-top: 10px; }
+.attachments .att button { position: absolute; top: 4px; right: -6px; width: 22px; height: 22px; border-radius: 50%;
+  border: 1px solid var(--border); background: var(--panel); color: var(--text); cursor: pointer; line-height: 1; }
+img.thumb { display: block; max-width: 180px; max-height: 140px; border-radius: 10px; border: 1px solid var(--border); margin-bottom: 6px; }
+.msg.user img.thumb { margin-left: auto; }
+.composer label.btn { padding: 7px 10px; cursor: pointer; }
 .composer { border-top: 1px solid var(--border); padding: 12px; display: flex; gap: 8px; align-items: flex-end; }
 .composer textarea { min-height: 44px; max-height: 200px; }
 

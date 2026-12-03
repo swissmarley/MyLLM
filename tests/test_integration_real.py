@@ -331,3 +331,25 @@ def test_tool_calling_loop_with_openai_sdk(live_server):
             {"role": "tool", "tool_call_id": call["id"], "content": "18°C and sunny"}]
         final = sdk.chat.completions.create(model="agent", messages=messages, tools=tools)
         assert "18" in final.choices[0].message.content
+
+
+VISION_MODEL = os.environ.get("MYLLM_IT_VISION_MODEL")  # e.g. gemma4:e2b (~5 GB download)
+
+
+@pytest.mark.skipif(not VISION_MODEL, reason="set MYLLM_IT_VISION_MODEL (e.g. gemma4:e2b) to run")
+def test_vision_with_a_real_model(client):
+    from test_images import data_url, png
+
+    pull(client, VISION_MODEL)
+    client.post("/api/models", json={"name": "eyes", "initial_version": {
+        "backend": "ollama", "ref": VISION_MODEL, "params": {"temperature": 0, "think": False}}})
+    r = client.post("/v1/chat/completions", json={"model": "eyes", "max_tokens": 20, "messages": [{"role": "user", "content": [
+        {"type": "text", "text": "What colour is this image? Answer with one word."},
+        {"type": "image_url", "image_url": {"url": data_url(png(64, 64, (220, 20, 20)))}}]}]})
+    assert r.status_code == 200, r.text
+    assert "red" in r.json()["choices"][0]["message"]["content"].lower()
+    # a model without vision answers with a clear error instead of silently ignoring the picture
+    client.post("/api/models", json={"name": "blind", "initial_version": {"backend": "ollama", "ref": CHAT_MODEL}})
+    r = client.post("/v1/chat/completions", json={"model": "blind", "messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": data_url(png())}}]}]})
+    assert r.status_code == 400

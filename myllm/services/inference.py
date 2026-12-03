@@ -10,6 +10,7 @@ from typing import Any, AsyncIterator
 from ..backends.base import ChatResult, StreamChunk, normalize_messages
 from ..db import now
 from ..platform import Platform
+from . import images as image_inputs
 from .registry import Invalid, Resolved, apply_system_prompt, resolve
 
 
@@ -49,6 +50,26 @@ def apply_tool_choice(tools: list[dict[str, Any]] | None, choice: Any) -> list[d
     return tools
 
 
+def capture_view(message: dict[str, Any]) -> dict[str, Any]:
+    """What a captured interaction keeps of a message: images are replaced by a marker, never stored."""
+    view = {k: v for k, v in message.items() if k not in ("image_urls", "images")}
+    n = len(message.get("image_urls") or message.get("images") or [])
+    if n:
+        view["content"] = (view.get("content") or "") + " [image]" * n
+    return view
+
+
+async def load_images(platform: Platform, prepared: Prepared) -> None:
+    """Fetch/decode the request's images (before any response is sent, so problems are plain 400 errors)."""
+    if not any(m.get("image_urls") for m in prepared.messages):
+        return
+    if not platform.backend(prepared.resolved.backend).supports_images:
+        raise Invalid(f"Images need a vision model served by Ollama; '{prepared.resolved.spec}' runs on the "
+                      f"'{prepared.resolved.backend}' backend.")
+    settings = platform.settings
+    await image_inputs.load_images(prepared.messages, settings.max_image_mb * 1024**2, settings.image_urls)
+
+
 def response_text(content: str, tool_calls: list[dict[str, Any]]) -> str:
     """What a captured interaction stores as the answer: the text plus any tool calls, readable."""
     calls = [f"[tool call] {c['name']}({json.dumps(c['arguments'], ensure_ascii=False)})" for c in tool_calls]
@@ -82,7 +103,7 @@ def prepare(
             {
                 "model": resolved.model["name"] if resolved.model else spec,
                 "version_id": resolved.version["id"] if resolved.version else None,
-                "messages": user_messages,
+                "messages": [capture_view(m) for m in user_messages],
                 "response": "",
                 "source": source,
                 "created_at": now(),

@@ -77,6 +77,23 @@ def message_text(content: Any) -> str:
     return str(content)
 
 
+def message_images(message: dict[str, Any]) -> list[str]:
+    """Image URLs of a message: OpenAI image_url / input_image parts, or Ollama-style ``images`` (base64)."""
+    urls: list[str] = []
+    content = message.get("content")
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, dict) and part.get("type") in ("image_url", "input_image"):
+                value = part.get("image_url")
+                url = value.get("url") if isinstance(value, dict) else value
+                if url:
+                    urls.append(str(url))
+    for raw in message.get("images") or []:
+        if isinstance(raw, str) and raw:
+            urls.append(raw if raw.startswith(("data:", "http://", "https://")) else "data:image;base64," + raw)
+    return urls
+
+
 def new_call_id() -> str:
     return "call_" + uuid.uuid4().hex[:24]
 
@@ -114,6 +131,9 @@ def normalize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if role == "developer":  # newer OpenAI clients send this instead of "system"
             role = "system"
         msg: dict[str, Any] = {"role": role, "content": message_text(m.get("content"))}
+        images = message_images(m)
+        if images:
+            msg["image_urls"] = images  # turned into base64 by services.images before reaching a backend
         if m.get("tool_calls"):
             msg["tool_calls"] = normalize_tool_calls(m["tool_calls"])
         if role == "tool":
@@ -127,6 +147,7 @@ def normalize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 class Backend:
     name: str = "base"
     supports_tools = False
+    supports_images = False
 
     async def chat(self, ref: str, messages: list[dict[str, Any]], params: dict[str, Any],
                    tools: list[dict[str, Any]] | None = None) -> ChatResult:

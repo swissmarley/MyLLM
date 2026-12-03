@@ -14,9 +14,14 @@ def _count(text: str) -> int:
 
 class EchoBackend(Backend):
     name = "echo"
+    supports_images = True  # it only counts them: handy to test image plumbing without a vision model
 
     def _reply(self, ref: str, messages: list[dict[str, str]], params: dict[str, Any]) -> str:
-        last_user = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
+        last = next((m for m in reversed(messages) if m["role"] == "user"), {"content": ""})
+        last_user = last["content"]
+        if last.get("images"):
+            n = len(last["images"])
+            last_user += f" (+{n} image{'s' if n > 1 else ''})"
         system = next((m["content"] for m in messages if m["role"] == "system"), "")
         reply = f"[{ref}] {last_user}"
         if system:

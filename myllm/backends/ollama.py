@@ -58,6 +58,7 @@ async def _file_chunks(path: Path) -> AsyncIterator[bytes]:
 class OllamaBackend(Backend):
     name = "ollama"
     supports_tools = True
+    supports_images = True  # if the model itself has vision; Ollama answers with a clear error otherwise
 
     def __init__(self, base_url: str, timeout: float = 600.0, keep_alive: str = "30m",
                  transport: httpx.AsyncBaseTransport | None = None):

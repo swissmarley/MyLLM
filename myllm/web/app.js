@@ -322,7 +322,9 @@ routes.playground = async (_param, params) => {
     <div class="chat-layout">
       <div class="card chat">
         <div class="messages" id="messages"></div>
+        <div class="attachments" id="pg-attachments"></div>
         <form class="composer" id="composer">
+          <label class="btn" title="Attach images (for vision models such as Gemma 4)">📎<input type="file" id="pg-image" accept="image/*" multiple hidden></label>
           <textarea id="prompt" placeholder="Message… (Enter to send, Shift+Enter for a new line)" rows="1"></textarea>
           <button class="btn primary" id="send">Send</button>
         </form>
@@ -350,8 +352,57 @@ routes.playground = async (_param, params) => {
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("#composer").requestSubmit(); }
   });
   $("#composer").onsubmit = (e) => { e.preventDefault(); sendChat(); };
+  $("#pg-image").onchange = async (e) => {
+    for (const file of e.target.files) {
+      const url = await guard(() => imageDataUrl(file));
+      if (url) S.chat.pending.push(url);
+    }
+    e.target.value = "";
+    renderAttachments();
+  };
+  renderAttachments();
   renderChat();
 };
+
+S.chat.pending = [];  // images attached to the next message (data: URLs)
+
+function renderAttachments() {
+  const box = $("#pg-attachments");
+  if (!box) return;
+  box.innerHTML = S.chat.pending.map((u, i) =>
+    `<div class="att"><img class="thumb" src="${esc(u)}" alt="attached image"><button type="button" data-unattach="${i}" title="Remove">×</button></div>`).join("");
+  $$("[data-unattach]", box).forEach((b) => b.onclick = () => { S.chat.pending.splice(Number(b.dataset.unattach), 1); renderAttachments(); });
+}
+
+/** Read an image file as a data: URL; big photos are scaled down (vision models downscale them anyway). */
+function imageDataUrl(file, maxSide = 1536) {
+  return new Promise((resolve, reject) => {
+    if (!file.type.startsWith("image/")) { reject(new ApiError(`${file.name} is not an image`)); return; }
+    const reader = new FileReader();
+    reader.onerror = () => reject(new ApiError(`Cannot read ${file.name}`));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new ApiError(`${file.name} is not a readable image`));
+      img.onload = () => {
+        const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+        if (scale === 1 && file.size < 2 * 1024 * 1024) { resolve(reader.result); return; }
+        const canvas = Object.assign(document.createElement("canvas"),
+          { width: Math.round(img.width * scale), height: Math.round(img.height * scale) });
+        canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL("image/jpeg", 0.9));
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+/** A chat message as the API expects it: text plus image parts when there are images. */
+function apiMessage(m) {
+  if (!m.images?.length) return { role: m.role, content: m.content };
+  return { role: m.role, content: [{ type: "text", text: m.content },
+    ...m.images.map((url) => ({ type: "image_url", image_url: { url } }))] };
+}
 
 function renderChat() {
   const box = $("#messages");
@@ -361,7 +412,8 @@ function renderChat() {
     return;
   }
   box.innerHTML = S.chat.messages.map((m, i) => {
-    if (m.role === "user") return `<div class="msg user"><div class="bubble">${esc(m.content)}</div></div>`;
+    if (m.role === "user") return `<div class="msg user">${(m.images || []).map((u) => `<img class="thumb" src="${esc(u)}" alt="image">`).join("")}
+        ${m.content ? `<div class="bubble">${esc(m.content)}</div>` : ""}</div>`;
     const meta = m.interactionId ? `
         <button data-rate="1" data-i="${i}" class="${m.rating === 1 ? "on" : ""}" title="Good answer">👍</button>
         <button data-rate="-1" data-i="${i}" class="${m.rating === -1 ? "on" : ""}" title="Bad answer">👎</button>
@@ -394,14 +446,15 @@ function renderChat() {
 async function sendChat() {
   const promptEl = $("#prompt");
   const text = promptEl.value.trim();
-  if (!text || S.chat.busy) return;
+  if ((!text && !S.chat.pending.length) || S.chat.busy) return;
   promptEl.value = "";
-  S.chat.messages.push({ role: "user", content: text });
+  S.chat.messages.push({ role: "user", content: text, images: S.chat.pending.splice(0) });
+  renderAttachments();
   const reply = { role: "assistant", content: "" };
   S.chat.messages.push(reply);
   renderChat();
   S.chat.busy = true; $("#send").disabled = true;
-  const history = S.chat.messages.filter((m) => m !== reply).map((m) => ({ role: m.role, content: m.content }));
+  const history = S.chat.messages.filter((m) => m !== reply).map(apiMessage);
   const system = $("#pg-system").value.trim();
   const body = { model: S.chat.model, messages: system ? [{ role: "system", content: system }, ...history] : history, stream: true };
   const temp = $("#pg-temp").value, max = $("#pg-max").value, think = $("#pg-think").value;
