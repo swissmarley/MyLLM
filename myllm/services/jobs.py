@@ -439,9 +439,10 @@ class JobRunner:
                         verdict = await chat_once(
                             self.platform, cfg["judge_model"],
                             evals.judge_messages(question, result.content, row.get("expected")),
-                            {"temperature": 0, "max_tokens": 8, "think": False},
+                            {"temperature": 0, "max_tokens": 16, "think": False},
                         )
                         judge_score = evals.parse_judge_score(verdict.content)
+                        item["judge_reply"] = verdict.content.strip()[:200]  # to see why it graded so
                     item.update(evals.score_item(result.content, row, judge_score))
                 except Exception as exc:  # noqa: BLE001
                     item.update({"error": str(exc), "score": 0.0})

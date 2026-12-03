@@ -312,3 +312,13 @@ def test_server_stop_marks_running_training_as_interrupted(settings, fake_ollama
     # leaving the block shuts the server down
     row = sqlite3.connect(settings.db_path).execute("SELECT status, error FROM jobs WHERE id = ?", [job_id]).fetchone()
     assert row == ("failed", "Interrupted because the server was stopped - use Retry")
+
+
+def test_judge_prompt_and_score_parsing():
+    prompt = evals.judge_messages("user: 12 x 7?", "84", "84")[0]["content"]
+    assert "a short answer that is correct gets 10" in prompt and "different fact than the REFERENCE" in prompt
+    assert "REFERENCE" not in evals.judge_messages("q", "a", None)[0]["content"]
+    assert evals.parse_judge_score("Score: 10") == 1.0
+    assert evals.parse_judge_score("The answer has 3 mistakes.\nScore: 4") == 0.4  # the score line wins
+    assert evals.parse_judge_score("**Score:** 7") == 0.7
+    assert evals.parse_judge_score("8") == 0.8 and evals.parse_judge_score("no idea") is None

@@ -1152,7 +1152,7 @@ async function evalDetail(id) {
         <div style="padding:12px 0;border-bottom:1px solid var(--border)">
           ${conversation(group[0].prompt.slice(-2), group[0].expected)}
           <div class="compare" style="grid-template-columns:repeat(${Math.min(group.length, 3)},minmax(0,1fr));margin-top:8px">
-          ${group.map((it) => `<div><div class="small muted">${esc(it.model)} · ${fmt.pct(it.score)}${it.check_failures?.length ? ` · ${esc(it.check_failures.join("; "))}` : ""}</div>
+          ${group.map((it) => `<div><div class="small muted">${esc(it.model)} · ${fmt.pct(it.score)}${it.check_failures?.length ? ` · ${esc(it.check_failures.join("; "))}` : ""}${it.judge_reply ? ` · judge: “${esc(it.judge_reply)}”` : ""}</div>
             <div class="cell">${it.error ? `<span class="error">${esc(it.error)}</span>` : esc(it.output)}</div></div>`).join("")}</div></div>`).join("")}</div>` : ""}`;
     $("#cancel") && ($("#cancel").onclick = () => guard(() => api(`/api/jobs/${id}/cancel`, { method: "POST" }), "Cancelling…"));
     $("#retry") && ($("#retry").onclick = async () => {

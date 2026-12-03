@@ -9,17 +9,24 @@ from typing import Any
 
 _PUNCT = re.compile(f"[{re.escape(string.punctuation)}]")
 
-JUDGE_PROMPT = """You are a strict grader. Rate how well the ANSWER responds to the QUESTION{ref_clause}.
-Consider correctness, completeness and helpfulness. Reply with a single integer from 1 (useless) to 10 (perfect)
-and nothing else.
+# Tested with real models: with a bare "reply 1-10" prompt a small judge (gemma4:e2b) gave 1/10 to correct but
+# terse answers such as "84" or "Au" (it read "1" as "yes"). Explicit anchors and a "Score: N" line fix that.
+JUDGE_PROMPT = """You are grading an answer to a question{ref_clause}.
 
 QUESTION:
 {question}
 {reference}
-ANSWER:
+ANSWER TO GRADE:
 {answer}
 
-SCORE:"""
+Grade the ANSWER on this scale:
+10 = correct and complete (a short answer that is correct gets 10; length and style do not matter)
+7 = mostly correct, minor mistake or missing detail
+4 = partially correct
+1 = wrong, irrelevant or empty{strict}
+
+Reply with exactly one line: "Score: N" where N is 1, 4, 7 or 10 (or a number in between)."""
+_STRICT = "\nAn answer that states a different fact than the REFERENCE (another number, name, place, ...) is wrong: 1."
 
 
 def normalize(text: str) -> str:
@@ -80,16 +87,19 @@ def _as_list(value: Any) -> list[str]:
 
 def judge_messages(question: str, answer: str, reference: str | None) -> list[dict[str, str]]:
     prompt = JUDGE_PROMPT.format(
-        ref_clause=", using the REFERENCE answer as ground truth" if reference else "",
+        ref_clause=" (a REFERENCE answer is given as ground truth)" if reference else "",
         question=question,
-        reference=f"\nREFERENCE:\n{reference}\n" if reference else "",
+        reference=f"\nREFERENCE ANSWER:\n{reference}\n" if reference else "",
         answer=answer,
+        strict=_STRICT if reference else "",
     )
     return [{"role": "user", "content": prompt}]
 
 
 def parse_judge_score(text: str) -> float | None:
-    match = re.search(r"\b(10|[1-9])\b", text or "")
+    """The judge's grade as 0.1..1.0: the "Score: N" line if present, else the first number from 1 to 10."""
+    text = text or ""
+    match = re.search(r"score\s*[:=]?\s*\**\s*(10|[1-9])\b", text, re.IGNORECASE) or re.search(r"\b(10|[1-9])\b", text)
     return int(match.group(1)) / 10 if match else None
 
 
