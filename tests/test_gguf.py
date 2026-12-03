@@ -160,3 +160,46 @@ def test_import_sets_ollama_renderer_for_new_families(settings, fake_ollama, tmp
         created = fake_ollama.created[-1]
         assert created["renderer"] == "gemma4" and created["parser"] == "gemma4"
         assert job["result"]["version"] == 2
+
+
+def _train_module():
+    import importlib
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "myllm" / "training"))
+    return importlib.import_module("train")
+
+
+def _fake_safetensors(path, shapes: dict):
+    import struct
+
+    header = {name: {"dtype": "BF16", "shape": shape, "data_offsets": [0, 0]} for name, shape in shapes.items()}
+    header["__metadata__"] = {"format": "pt"}
+    raw = json.dumps(header).encode()
+    path.write_bytes(struct.pack("<Q", len(raw)) + raw)
+
+
+def test_gguf_memory_estimate_and_refusal(tmp_path, monkeypatch):
+    train = _train_module()
+    model = tmp_path / "merged"
+    model.mkdir()
+    # Gemma 4 E2B's per-layer embedding table: 8960 x 262144 values
+    _fake_safetensors(model / "model.safetensors", {"per_layer": [8960, 262144], "small": [1536, 1536]})
+    need = train.gguf_memory_estimate(model)
+    assert 15 * 1024**3 < need < 16 * 1024**3
+    monkeypatch.setattr(train, "available_memory_bytes", lambda: 8 * 1024**3)
+    with pytest.raises(RuntimeError, match="not enough free memory"):
+        train.convert_to_gguf(model, tmp_path / "out.gguf", "q8_0", tmp_path / "no-llama-cpp")
+    assert train.gguf_memory_estimate(tmp_path) is None  # no weights, no estimate
+
+
+def test_cpu_precision_picks_bf16_only_when_fp32_does_not_fit(monkeypatch):
+    import torch
+
+    train = _train_module()
+    monkeypatch.setattr(train, "available_memory_bytes", lambda: 14 * 1024**3)
+    monkeypatch.setattr(train, "checkpoint_bytes", lambda base: 10 * 1024**3)  # ~5B params in bf16
+    assert train.cpu_precision(torch, "big") == torch.bfloat16
+    monkeypatch.setattr(train, "checkpoint_bytes", lambda base: 300 * 1024**2)  # a small model
+    assert train.cpu_precision(torch, "small") == torch.float32

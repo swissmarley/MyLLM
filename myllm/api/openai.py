@@ -50,6 +50,9 @@ class ChatRequest(BaseModel):
     frequency_penalty: float | None = None
     repeat_penalty: float | None = None
     num_ctx: int | None = None
+    # Function calling, as in OpenAI's API (served through Ollama)
+    tools: list[dict[str, Any]] | None = None
+    tool_choice: str | dict[str, Any] | None = None
     # Reasoning models: OpenAI's reasoning_effort ("none"/"minimal" turn thinking off) or MyLLM's plain `think`.
     reasoning_effort: str | None = None
     think: bool | None = None
@@ -104,10 +107,23 @@ def _usage(prompt: int, completion: int) -> dict[str, int]:
     return {"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion}
 
 
-def _message(content: str, reasoning: str = "") -> dict[str, Any]:
+def _tool_call(call: dict[str, Any], index: int | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {"id": call["id"], "type": "function",
+                           "function": {"name": call["name"],
+                                        "arguments": json.dumps(call["arguments"], ensure_ascii=False)}}
+    if index is not None:
+        out["index"] = index
+    return out
+
+
+def _message(content: str, reasoning: str = "", tool_calls: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     message: dict[str, Any] = {"role": "assistant", "content": content}
     if reasoning:
         message["reasoning_content"] = reasoning  # the field Open WebUI, LibreChat & co. display as "thinking"
+    if tool_calls:
+        message["tool_calls"] = [_tool_call(c) for c in tool_calls]
+        if not content:
+            message["content"] = None  # what OpenAI returns when the model only calls tools
     return message
 
 
@@ -139,7 +155,8 @@ async def chat_completions(body: ChatRequest, request: Request, caller: Caller =
     source = request.headers.get("x-myllm-source", "api")[:32]
     messages = [m.model_dump() for m in body.messages]
     try:
-        prepared = inference.prepare(platform, body.model, messages, body.params(), capture=capture, source=source)
+        prepared = inference.prepare(platform, body.model, messages, body.params(), capture=capture, source=source,
+                                     tools=body.tools, tool_choice=body.tool_choice)
     except BackendError as exc:
         return openai_error(str(exc), exc.status)
     completion_id = "chatcmpl-" + uuid.uuid4().hex[:24]
@@ -159,7 +176,7 @@ async def chat_completions(body: ChatRequest, request: Request, caller: Caller =
             "created": created,
             "model": body.model,
             "system_fingerprint": prepared.resolved.label,
-            "choices": [{"index": 0, "message": _message(result.content, result.reasoning),
+            "choices": [{"index": 0, "message": _message(result.content, result.reasoning, result.tool_calls),
                          "finish_reason": result.finish_reason}],
             "usage": _usage(result.prompt_tokens, result.completion_tokens),
         })
@@ -171,8 +188,14 @@ async def chat_completions(body: ChatRequest, request: Request, caller: Caller =
                 "system_fingerprint": prepared.resolved.label}
         yield _sse({**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""},
                                          "finish_reason": None}]})
+        n_calls = 0
         try:
             async for chunk in inference.stream(platform, prepared, caller.key_id):
+                if chunk.tool_calls:  # each call is sent whole, in one delta (clients concatenate per index)
+                    deltas = [_tool_call(c, n_calls + i) for i, c in enumerate(chunk.tool_calls)]
+                    n_calls += len(deltas)
+                    yield _sse({**base, "choices": [{"index": 0, "delta": {"tool_calls": deltas},
+                                                     "finish_reason": None}]})
                 if chunk.reasoning:
                     yield _sse({**base, "choices": [{"index": 0, "delta": {"reasoning_content": chunk.reasoning},
                                                      "finish_reason": None}]})

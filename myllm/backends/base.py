@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator
 
@@ -36,12 +38,14 @@ class ChatResult:
     completion_tokens: int = 0
     finish_reason: str = "stop"
     reasoning: str = ""  # the "thinking" of reasoning models, kept apart from the answer
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)  # [{id, name, arguments: dict}]
 
 
 @dataclass
 class StreamChunk:
     delta: str = ""
     reasoning: str = ""
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
     done: bool = False
     prompt_tokens: int = 0
     completion_tokens: int = 0
@@ -73,24 +77,64 @@ def message_text(content: Any) -> str:
     return str(content)
 
 
-def normalize_messages(messages: list[dict[str, Any]]) -> list[dict[str, str]]:
+def new_call_id() -> str:
+    return "call_" + uuid.uuid4().hex[:24]
+
+
+def parse_arguments(raw: Any) -> dict[str, Any]:
+    """Tool-call arguments: OpenAI sends a JSON string, Ollama an object."""
+    if isinstance(raw, dict):
+        return raw
+    if raw in (None, ""):
+        return {}
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return {"input": str(raw)}
+    return value if isinstance(value, dict) else {"input": value}
+
+
+def normalize_tool_calls(calls: Any) -> list[dict[str, Any]]:
+    """[{id, name, arguments: dict}] from OpenAI- or Ollama-style tool calls."""
+    out = []
+    for call in calls or []:
+        if not isinstance(call, dict):
+            continue
+        fn = call.get("function") or {}
+        out.append({"id": call.get("id") or new_call_id(), "name": str(fn.get("name") or ""),
+                    "arguments": parse_arguments(fn.get("arguments"))})
+    return out
+
+
+def normalize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Backend-neutral messages: {role, content} plus, when present, tool_calls / tool_call_id / name."""
     out = []
     for m in messages:
         role = m.get("role", "user")
         if role == "developer":  # newer OpenAI clients send this instead of "system"
             role = "system"
-        out.append({"role": role, "content": message_text(m.get("content"))})
+        msg: dict[str, Any] = {"role": role, "content": message_text(m.get("content"))}
+        if m.get("tool_calls"):
+            msg["tool_calls"] = normalize_tool_calls(m["tool_calls"])
+        if role == "tool":
+            for key in ("tool_call_id", "name"):
+                if m.get(key):
+                    msg[key] = str(m[key])
+        out.append(msg)
     return out
 
 
 class Backend:
     name: str = "base"
+    supports_tools = False
 
-    async def chat(self, ref: str, messages: list[dict[str, str]], params: dict[str, Any]) -> ChatResult:
+    async def chat(self, ref: str, messages: list[dict[str, Any]], params: dict[str, Any],
+                   tools: list[dict[str, Any]] | None = None) -> ChatResult:
         raise NotImplementedError
 
     def stream_chat(
-        self, ref: str, messages: list[dict[str, str]], params: dict[str, Any]
+        self, ref: str, messages: list[dict[str, Any]], params: dict[str, Any],
+        tools: list[dict[str, Any]] | None = None,
     ) -> AsyncIterator[StreamChunk]:
         raise NotImplementedError
 

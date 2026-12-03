@@ -61,6 +61,9 @@ class HFBackend(Backend):
                     dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
                     kwargs.update(_dtype_kwarg(dtype))
                     kwargs["device_map"] = "auto"
+                else:
+                    # keep the checkpoint's precision (bf16 for most models): fp32 would double the RAM needed
+                    kwargs.update(_dtype_kwarg("auto"))
                 model = AutoModelForCausalLM.from_pretrained(ref, **kwargs)
             except Exception as exc:  # noqa: BLE001
                 raise BackendError(f"Failed to load '{ref}': {exc}", status=404) from exc
@@ -125,10 +128,10 @@ class HFBackend(Backend):
             finish_reason="length" if new_tokens.shape[0] >= max_new else "stop",
         )
 
-    async def chat(self, ref, messages, params) -> ChatResult:
+    async def chat(self, ref, messages, params, tools=None) -> ChatResult:
         return await asyncio.to_thread(self._generate, ref, messages, params)
 
-    async def stream_chat(self, ref, messages, params) -> AsyncIterator[StreamChunk]:
+    async def stream_chat(self, ref, messages, params, tools=None) -> AsyncIterator[StreamChunk]:
         model, tokenizer = await asyncio.to_thread(self._load, ref)
         from transformers import TextIteratorStreamer
 

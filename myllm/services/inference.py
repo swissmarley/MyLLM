@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass
 from typing import Any, AsyncIterator
@@ -9,15 +10,49 @@ from typing import Any, AsyncIterator
 from ..backends.base import ChatResult, StreamChunk, normalize_messages
 from ..db import now
 from ..platform import Platform
-from .registry import Resolved, apply_system_prompt, resolve
+from .registry import Invalid, Resolved, apply_system_prompt, resolve
 
 
 @dataclass
 class Prepared:
     resolved: Resolved
-    messages: list[dict[str, str]]
+    messages: list[dict[str, Any]]
     params: dict[str, Any]
     interaction_id: int | None
+    tools: list[dict[str, Any]] | None = None
+
+
+def validate_tools(tools: list[Any] | None) -> list[dict[str, Any]] | None:
+    if not tools:
+        return None
+    out = []
+    for tool in tools:
+        fn = tool.get("function") if isinstance(tool, dict) else None
+        if tool.get("type", "function") != "function" or not isinstance(fn, dict) or not fn.get("name"):
+            raise Invalid('Each tool must look like {"type": "function", "function": {"name": "...", '
+                          '"description": "...", "parameters": {...JSON schema...}}}')
+        out.append({"type": "function", "function": fn})
+    return out
+
+
+def apply_tool_choice(tools: list[dict[str, Any]] | None, choice: Any) -> list[dict[str, Any]] | None:
+    """OpenAI's tool_choice on top of Ollama, which has no such switch: "none" hides the tools, a named
+    function leaves only that one. "auto" and "required" let the model decide (Ollama cannot force a call)."""
+    if not tools or choice == "none":
+        return None
+    if isinstance(choice, dict):
+        name = (choice.get("function") or {}).get("name")
+        chosen = [t for t in tools if t["function"]["name"] == name]
+        if not chosen:
+            raise Invalid(f"tool_choice names a tool that is not in 'tools': {name!r}")
+        return chosen
+    return tools
+
+
+def response_text(content: str, tool_calls: list[dict[str, Any]]) -> str:
+    """What a captured interaction stores as the answer: the text plus any tool calls, readable."""
+    calls = [f"[tool call] {c['name']}({json.dumps(c['arguments'], ensure_ascii=False)})" for c in tool_calls]
+    return "\n".join([content, *calls] if content else calls)
 
 
 def prepare(
@@ -28,9 +63,15 @@ def prepare(
     *,
     capture: bool = False,
     source: str = "api",
+    tools: list[Any] | None = None,
+    tool_choice: Any = None,
 ) -> Prepared:
     resolved = resolve(platform.db, spec)
-    platform.backend(resolved.backend)  # fail early if the backend is disabled
+    backend = platform.backend(resolved.backend)  # fail early if the backend is disabled
+    tools = apply_tool_choice(validate_tools(tools), tool_choice)
+    if tools and not backend.supports_tools:
+        raise Invalid(f"Tool calling needs a model served by Ollama; '{spec}' runs on the "
+                      f"'{resolved.backend}' backend.")
     user_messages = normalize_messages(messages)
     full_messages = apply_system_prompt(user_messages, resolved.system_prompt)
     params = {**resolved.params, **{k: v for k, v in (request_params or {}).items() if v is not None}}
@@ -47,7 +88,7 @@ def prepare(
                 "created_at": now(),
             },
         )
-    return Prepared(resolved, full_messages, params, interaction_id)
+    return Prepared(resolved, full_messages, params, interaction_id, tools)
 
 
 def _record(platform: Platform, prepared: Prepared, key_id: int | None, prompt: int, completion: int,
@@ -72,11 +113,12 @@ async def complete(platform: Platform, prepared: Prepared, key_id: int | None = 
     started = time.perf_counter()
     backend = platform.backend(prepared.resolved.backend)
     try:
-        result = await backend.chat(prepared.resolved.ref, prepared.messages, prepared.params)
+        result = await backend.chat(prepared.resolved.ref, prepared.messages, prepared.params, tools=prepared.tools)
     except Exception:
         _record(platform, prepared, key_id, 0, 0, started, ok=False)
         raise
-    _record(platform, prepared, key_id, result.prompt_tokens, result.completion_tokens, started, True, result.content)
+    _record(platform, prepared, key_id, result.prompt_tokens, result.completion_tokens, started, True,
+            response_text(result.content, result.tool_calls))
     return result
 
 
@@ -84,14 +126,17 @@ async def stream(platform: Platform, prepared: Prepared, key_id: int | None = No
     started = time.perf_counter()
     backend = platform.backend(prepared.resolved.backend)
     parts: list[str] = []
+    calls: list[dict[str, Any]] = []
     final: StreamChunk | None = None
     failed = False
     try:
-        async for chunk in backend.stream_chat(prepared.resolved.ref, prepared.messages, prepared.params):
+        async for chunk in backend.stream_chat(prepared.resolved.ref, prepared.messages, prepared.params,
+                                               tools=prepared.tools):
             if chunk.done:
                 final = chunk
             if chunk.delta:
                 parts.append(chunk.delta)
+            calls.extend(chunk.tool_calls)
             yield chunk
     except Exception:
         failed = True
@@ -107,7 +152,7 @@ async def stream(platform: Platform, prepared: Prepared, key_id: int | None = No
             final.completion_tokens if final else len(parts),
             started,
             not failed,
-            "".join(parts) or None,
+            response_text("".join(parts), calls) or None,
         )
 
 

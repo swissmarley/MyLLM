@@ -227,6 +227,46 @@ def copy_processor_files(base_model: str, target: Path) -> None:
             shutil.copy(src / name, target / name)
 
 
+def checkpoint_bytes(base_model: str) -> int | None:
+    """Size of the checkpoint's weight files (downloads them first for a hub id; from_pretrained would anyway)."""
+    try:
+        root = Path(base_model)
+        if not root.is_dir():
+            from huggingface_hub import snapshot_download
+
+            root = Path(snapshot_download(base_model, allow_patterns=["*.safetensors", "*.json"]))
+        return sum(p.stat().st_size for p in root.glob("*.safetensors")) or None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def available_memory_bytes() -> int | None:
+    try:
+        import psutil
+
+        return int(psutil.virtual_memory().available)
+    except Exception:  # noqa: BLE001
+        try:
+            with open("/proc/meminfo") as fh:
+                for line in fh:
+                    if line.startswith("MemAvailable:"):
+                        return int(line.split()[1]) * 1024
+        except OSError:
+            pass
+    return None
+
+
+def cpu_precision(torch, base_model: str):
+    """fp32 is the safe default on CPU, but a big model in fp32 (4 bytes/param) may not fit in RAM:
+    then train in bfloat16 (fast on CPUs with AVX512-BF16/AMX, emulated elsewhere)."""
+    size, available = checkpoint_bytes(base_model), available_memory_bytes()
+    if size and available and size * 2 > available * 0.6:
+        log(f"An fp32 copy of this model (~{size * 2 / 1024**3:.0f} GB) would not fit in RAM "
+            f"({available / 1024**3:.0f} GB free): training in bfloat16")
+        return torch.bfloat16
+    return torch.float32
+
+
 def pick_precision(torch, requested: str):
     if requested == "fp32":
         return torch.float32
@@ -298,7 +338,11 @@ def train(cfg: dict) -> dict:
     else:
         device = torch.device("cpu")
         log("No GPU found - training on CPU (fine for tiny models, slow for anything else)")
-    dtype = pick_precision(torch, cfg["precision"]) if device.type == "cuda" else torch.float32
+    if device.type == "cuda" or cfg["precision"] != "auto":
+        dtype = pick_precision(torch, cfg["precision"])
+    else:
+        dtype = cpu_precision(torch, cfg["base_model"])
+    log(f"Precision: {str(dtype).replace('torch.', '')}")
     if method == "qlora" and device.type != "cuda":
         raise RuntimeError("QLoRA (4-bit) needs an NVIDIA GPU. Use method 'lora' instead.")
 
@@ -457,7 +501,11 @@ def train(cfg: dict) -> dict:
         tokenizer.save_pretrained(adapter_dir)
         if cfg["merge"]:
             emit("status", stage="merging")
-            del model, optimizer
+            # free the training copy before loading the base again: two copies of a big model may not fit
+            del model, optimizer, scheduler, params
+            import gc
+
+            gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
             from peft import PeftModel
@@ -470,6 +518,8 @@ def train(cfg: dict) -> dict:
             merged.config.use_cache = True
             merged.save_pretrained(merged_dir, safe_serialization=True)
             tokenizer.save_pretrained(merged_dir)
+            del merged, base  # the GGUF converter runs next and needs the memory
+            gc.collect()
     if merged_dir.exists():
         copy_processor_files(cfg["base_model"], merged_dir)
     (output_dir / "metrics.json").write_text(json.dumps({"metrics": metrics, "history": history}, indent=2))
@@ -540,6 +590,14 @@ def convert_to_gguf(model_dir: Path, outfile: Path, outtype: str = "q8_0", llama
 
     if outtype not in GGUF_TYPES:
         raise ValueError(f"GGUF type must be one of {', '.join(GGUF_TYPES)}")
+    need, free = gguf_memory_estimate(model_dir), available_memory_bytes()
+    if need and free and need > free and not os.environ.get("MYLLM_GGUF_IGNORE_MEMORY"):
+        # better a clear refusal than the kernel's OOM killer, which may pick Ollama or the server instead
+        raise RuntimeError(
+            f"not enough free memory to convert this model to GGUF: llama.cpp's converter needs about "
+            f"{need / 1024**3:.1f} GB for it (its largest tensor is expanded to float32), {free / 1024**3:.1f} GB "
+            f"are free. Convert it on a machine with more RAM - a remote training bundle does it on the GPU box - "
+            f"or set MYLLM_GGUF_IGNORE_MEMORY=1 to try anyway.")
     llama = ensure_llama_cpp(Path(llama_cpp_dir) if llama_cpp_dir else default_llama_cpp_dir(), ref)
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [str(llama / "gguf-py"),
                                                                      os.environ.get("PYTHONPATH")]))}
@@ -552,12 +610,43 @@ def convert_to_gguf(model_dir: Path, outfile: Path, outtype: str = "q8_0", llama
             cmd += ["--model-name", f"{base}-myllm"]
     proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
     if proc.returncode != 0 or not Path(outfile).exists():
+        Path(outfile).unlink(missing_ok=True)  # never leave a half-written GGUF behind
         output = (proc.stdout + proc.stderr).strip()
+        if proc.returncode in (-9, 137):
+            raise RuntimeError("the GGUF converter was killed, almost certainly for lack of memory: convert this "
+                               "model on a machine with more RAM (e.g. inside a remote training bundle)")
         hint = ""
         if "No module named" in output:
             hint = " (the converter needs torch, transformers, sentencepiece and protobuf: pip install 'myllm[train]')"
         raise RuntimeError(f"GGUF conversion failed{hint}: {output[-800:]}")
     return Path(outfile)
+
+
+def gguf_memory_estimate(model_dir: Path) -> int | None:
+    """Rough peak RAM of llama.cpp's converter, from the safetensors headers (nothing is loaded).
+
+    It turns the largest tensor into float32 (4 bytes per value) next to its converted copy (up to 2 more bytes),
+    plus ~2 GB for Python and libraries. Measured on Gemma 4 E2B, whose 2.35 billion-value per-layer embedding
+    table makes the converter need ~16 GB although the model is only 10 GB on disk.
+    """
+    import struct
+
+    largest = 0
+    for path in Path(model_dir).glob("*.safetensors"):
+        try:
+            with open(path, "rb") as fh:
+                (size,) = struct.unpack("<Q", fh.read(8))
+                header = json.loads(fh.read(size))
+        except (OSError, ValueError, struct.error):
+            return None
+        for name, info in header.items():
+            if name == "__metadata__":
+                continue
+            numel = 1
+            for dim in info.get("shape", []):
+                numel *= int(dim)
+            largest = max(largest, numel)
+    return largest * 6 + 2 * 1024**3 if largest else None
 
 
 def make_archive(output_dir: Path, extra: list[Path]) -> Path:

@@ -10,7 +10,7 @@ from typing import Any, AsyncIterator
 
 import httpx
 
-from .base import Backend, BackendError, BackendHealth, ChatResult, StreamChunk
+from .base import Backend, BackendError, BackendHealth, ChatResult, StreamChunk, normalize_tool_calls
 
 _OPTION_MAP = {
     "temperature": "temperature",
@@ -57,6 +57,7 @@ async def _file_chunks(path: Path) -> AsyncIterator[bytes]:
 
 class OllamaBackend(Backend):
     name = "ollama"
+    supports_tools = True
 
     def __init__(self, base_url: str, timeout: float = 600.0, keep_alive: str = "30m",
                  transport: httpx.AsyncBaseTransport | None = None):
@@ -90,16 +91,18 @@ class OllamaBackend(Backend):
         except Exception:
             return f"Ollama HTTP {response.status_code}: {response.text[:300]}"
 
-    def _chat_body(self, ref, messages, params, stream: bool) -> dict[str, Any]:
+    def _chat_body(self, ref, messages, params, stream: bool, tools=None) -> dict[str, Any]:
         body = {
             "model": ref,
-            "messages": messages,
+            "messages": ollama_messages(messages),
             "stream": stream,
             "options": to_options(params),
             "keep_alive": self.keep_alive,
         }
         if params.get("think") is not None:
             body["think"] = bool(params["think"])
+        if tools:
+            body["tools"] = tools
         return body
 
     @staticmethod
@@ -107,8 +110,8 @@ class OllamaBackend(Backend):
         return "does not support thinking" in str(exc)
 
     # -- inference ---------------------------------------------------------
-    async def chat(self, ref, messages, params) -> ChatResult:
-        body = self._chat_body(ref, messages, params, False)
+    async def chat(self, ref, messages, params, tools=None) -> ChatResult:
+        body = self._chat_body(ref, messages, params, False, tools)
         try:
             response = await self._request("POST", "/api/chat", json=body)
         except BackendError as exc:
@@ -118,16 +121,18 @@ class OllamaBackend(Backend):
             response = await self._request("POST", "/api/chat", json=body)
         data = response.json()
         message = data.get("message", {})
+        tool_calls = normalize_tool_calls(message.get("tool_calls"))
         return ChatResult(
             content=message.get("content", ""),
             reasoning=message.get("thinking") or "",
+            tool_calls=tool_calls,
             prompt_tokens=int(data.get("prompt_eval_count") or 0),
             completion_tokens=int(data.get("eval_count") or 0),
-            finish_reason=_finish(data.get("done_reason")),
+            finish_reason="tool_calls" if tool_calls else _finish(data.get("done_reason")),
         )
 
-    async def stream_chat(self, ref, messages, params) -> AsyncIterator[StreamChunk]:
-        body = self._chat_body(ref, messages, params, True)
+    async def stream_chat(self, ref, messages, params, tools=None) -> AsyncIterator[StreamChunk]:
+        body = self._chat_body(ref, messages, params, True, tools)
         try:
             async for chunk in self._stream(body):
                 yield chunk
@@ -144,6 +149,7 @@ class OllamaBackend(Backend):
                 if response.status_code >= 400:
                     await response.aread()
                     raise BackendError(self._error_text(response), status=response.status_code)
+                called_tools = False
                 async for line in response.aiter_lines():
                     if not line.strip():
                         continue
@@ -152,14 +158,16 @@ class OllamaBackend(Backend):
                         raise BackendError("Ollama: " + str(data["error"]))
                     message = data.get("message", {})
                     delta, thinking = message.get("content", ""), message.get("thinking") or ""
-                    if delta or thinking:
-                        yield StreamChunk(delta=delta, reasoning=thinking)
+                    tool_calls = normalize_tool_calls(message.get("tool_calls"))
+                    called_tools = called_tools or bool(tool_calls)
+                    if delta or thinking or tool_calls:
+                        yield StreamChunk(delta=delta, reasoning=thinking, tool_calls=tool_calls)
                     if data.get("done"):
                         yield StreamChunk(
                             done=True,
                             prompt_tokens=int(data.get("prompt_eval_count") or 0),
                             completion_tokens=int(data.get("eval_count") or 0),
-                            finish_reason=_finish(data.get("done_reason")),
+                            finish_reason="tool_calls" if called_tools else _finish(data.get("done_reason")),
                         )
                         return
         except httpx.ConnectError as exc:
@@ -264,6 +272,27 @@ class OllamaBackend(Backend):
             for path in candidates:
                 files[path.name] = await self.push_blob(path)
         await self.create_model(name, files=files, renderer=renderer, parser=parser)
+
+
+def ollama_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """MyLLM's neutral messages -> Ollama's: tool calls carry their arguments as an object and tool results
+    name the tool (Ollama matches results by tool_name, OpenAI clients by tool_call_id)."""
+    names: dict[str, str] = {}
+    out = []
+    for m in messages:
+        msg: dict[str, Any] = {"role": m["role"], "content": m.get("content", "")}
+        if m.get("images"):
+            msg["images"] = m["images"]
+        if m.get("tool_calls"):
+            msg["tool_calls"] = [{"function": {"name": c["name"], "arguments": c["arguments"]}}
+                                 for c in m["tool_calls"]]
+            names.update({c["id"]: c["name"] for c in m["tool_calls"]})
+        if m["role"] == "tool":
+            name = m.get("name") or names.get(m.get("tool_call_id", ""))
+            if name:
+                msg["tool_name"] = name
+        out.append(msg)
+    return out
 
 
 def _finish(reason: str | None) -> str:

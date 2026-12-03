@@ -96,6 +96,7 @@ class TrainIn(BaseModel):
     val_split: float = 0.05
     seed: int = 42
     max_steps: int | None = None
+    precision: Literal["auto", "bf16", "fp16", "fp32"] = "auto"
     target: Literal["ollama", "hf"] = "ollama"
     system_prompt: str | None = None
     params: dict[str, Any] | None = None

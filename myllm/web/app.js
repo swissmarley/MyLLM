@@ -899,6 +899,8 @@ routes.training = async (_param, params) => {
           <div><label>Validation split</label><input name="val_split" type="number" step="0.01" min="0" max="0.5" value="0.05"></div>
           <div><label>Max steps <span class="hint">(overrides epochs)</span></label><input name="max_steps" type="number" min="1"></div>
           <div><label>Seed</label><input name="seed" type="number" value="42"></div>
+          <div><label>Precision <span class="hint">(auto: bf16 on GPU; on CPU fp32, or bf16 when fp32 would not fit in RAM)</span></label>
+            <select name="precision"><option value="auto">auto</option><option value="bf16">bf16</option><option value="fp16">fp16</option><option value="fp32">fp32</option></select></div>
           <div class="wide"><label>System prompt for the new version <span class="hint">(empty = keep the current one)</span></label><textarea name="system_prompt" rows="2"></textarea></div>
           <div class="wide"><label>Notes</label><input name="notes"></div>
           <div class="wide"><label>Test prompts <span class="hint">(one per line - answered by the new model right after training)</span></label>

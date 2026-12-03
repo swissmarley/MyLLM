@@ -212,13 +212,19 @@ def from_interactions(db: Database, datasets_dir: Path, name: str, model: str | 
         sql += " AND (rating IS NULL OR rating >= 0 OR (correction IS NOT NULL AND correction != ''))"
     sql += " ORDER BY id"
     rows = []
+    skipped = 0
     for item in db.all(sql, params):
         answer = item["correction"] or item["response"]
-        messages = [m for m in item["messages"] if m.get("content")]
-        if not messages:
+        messages = [{"role": m.get("role"), "content": m.get("content")} for m in item["messages"] if m.get("content")]
+        uses_tools = any(m.get("role") == "tool" or m.get("tool_calls") for m in item["messages"])
+        if not messages or uses_tools or answer.lstrip().startswith("[tool call]"):
+            skipped += 1  # tool-calling conversations are not turned into training rows (yet)
             continue
-        rows.append(normalize_row({"messages": [*messages, {"role": "assistant", "content": answer}]}, kind))
+        try:
+            rows.append(normalize_row({"messages": [*messages, {"role": "assistant", "content": answer}]}, kind))
+        except ValueError:
+            skipped += 1
     if not rows:
         raise Invalid("No usable interactions yet. Rate answers with 👍 or write corrections in the Feedback tab.")
-    stats = compute_stats(rows)
+    stats = compute_stats(rows, skipped)
     return save(db, datasets_dir, name, kind, rows, stats, {"type": "interactions", "model": model})

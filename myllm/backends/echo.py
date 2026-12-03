@@ -26,12 +26,12 @@ class EchoBackend(Backend):
             reply = " ".join(reply.split()[: int(max_tokens)])
         return reply
 
-    async def chat(self, ref, messages, params) -> ChatResult:
+    async def chat(self, ref, messages, params, tools=None) -> ChatResult:
         reply = self._reply(ref, messages, params)
         prompt = sum(_count(m["content"]) for m in messages)
         return ChatResult(reply, prompt_tokens=prompt, completion_tokens=_count(reply))
 
-    async def stream_chat(self, ref, messages, params) -> AsyncIterator[StreamChunk]:
+    async def stream_chat(self, ref, messages, params, tools=None) -> AsyncIterator[StreamChunk]:
         reply = self._reply(ref, messages, params)
         words = reply.split(" ")
         for i, word in enumerate(words):

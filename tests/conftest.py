@@ -34,6 +34,16 @@ class FakeOllama:
             self.chats.append(body)
             if body["model"] not in self.models:
                 return httpx.Response(404, json={"error": f"model '{body['model']}' not found"})
+            if body.get("tools") and body["messages"][-1]["role"] != "tool":
+                # a tool-capable model asked about something a tool can answer: call the first tool
+                call = {"function": {"name": body["tools"][0]["function"]["name"], "arguments": {"city": "Paris"}}}
+                msg = {"role": "assistant", "content": "", "tool_calls": [call]}
+                end = {"done": True, "done_reason": "stop", "prompt_eval_count": 20, "eval_count": 8}
+                if body.get("stream"):
+                    lines = [json.dumps({"message": msg, "done": False}),
+                             json.dumps({"message": {"role": "assistant", "content": ""}, **end})]
+                    return httpx.Response(200, content="\n".join(lines).encode())
+                return httpx.Response(200, json={"message": msg, **end})
             thinker = "think" in body["model"]
             if body.get("think") and not thinker:
                 return httpx.Response(400, json={"error": f"\"{body['model']}\" does not support thinking"})

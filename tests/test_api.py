@@ -226,3 +226,83 @@ def test_stream_cut_short_still_records_usage_and_capture(client):
     assert usage["totals"]["completion_tokens"] == 2
     item = client.get("/api/interactions?rated=any").json()[0]
     assert item["id"] == interaction_id and item["response"] == "".join(c.delta for c in received)
+
+
+WEATHER_TOOL = {"type": "function", "function": {
+    "name": "get_weather", "description": "Current weather in a city",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}
+
+
+def test_tool_calling_round_trip(client, fake_ollama):
+    make_model(client, "agent", backend="ollama", ref="llama3.2:1b")
+    ask = [{"role": "user", "content": "What's the weather in Paris?"}]
+    r = client.post("/v1/chat/completions", json={"model": "agent", "messages": ask, "tools": [WEATHER_TOOL]})
+    assert r.status_code == 200, r.text
+    choice = r.json()["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    message = choice["message"]
+    assert message["content"] is None
+    call = message["tool_calls"][0]
+    assert call["type"] == "function" and call["id"].startswith("call_")
+    assert call["function"]["name"] == "get_weather"
+    assert json.loads(call["function"]["arguments"]) == {"city": "Paris"}  # OpenAI sends a JSON *string*
+    assert fake_ollama.chats[-1]["tools"] == [WEATHER_TOOL]
+
+    # the client runs the tool and sends the result back, matched by tool_call_id
+    follow_up = [*ask, message, {"role": "tool", "tool_call_id": call["id"], "content": "18°C and sunny"}]
+    r = client.post("/v1/chat/completions", json={"model": "agent", "messages": follow_up, "tools": [WEATHER_TOOL]})
+    assert r.json()["choices"][0]["message"]["content"] == "ollama says: 18°C and sunny"
+    sent = fake_ollama.chats[-1]["messages"]
+    assert sent[1]["tool_calls"] == [{"function": {"name": "get_weather", "arguments": {"city": "Paris"}}}]
+    assert sent[2] == {"role": "tool", "content": "18°C and sunny", "tool_name": "get_weather"}
+
+
+def test_tool_calling_streaming_and_choice(client, fake_ollama):
+    make_model(client, "agent", backend="ollama", ref="llama3.2:1b")
+    ask = [{"role": "user", "content": "Weather in Paris?"}]
+    r = client.post("/v1/chat/completions", json={"model": "agent", "stream": True, "messages": ask,
+                                                  "tools": [WEATHER_TOOL]})
+    events = sse_events(r.text)[:-1]
+    deltas = [e["choices"][0]["delta"] for e in events if e.get("choices")]
+    calls = [c for d in deltas for c in d.get("tool_calls", [])]
+    assert len(calls) == 1 and calls[0]["index"] == 0 and calls[0]["function"]["name"] == "get_weather"
+    assert events[-1]["choices"][0]["finish_reason"] == "tool_calls"
+
+    other = {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}}
+    client.post("/v1/chat/completions", json={"model": "agent", "messages": ask, "tools": [WEATHER_TOOL, other],
+                                             "tool_choice": {"type": "function", "function": {"name": "get_time"}}})
+    assert [t["function"]["name"] for t in fake_ollama.chats[-1]["tools"]] == ["get_time"]
+    r = client.post("/v1/chat/completions", json={"model": "agent", "messages": ask, "tools": [WEATHER_TOOL],
+                                                  "tool_choice": "none"})
+    assert "tools" not in fake_ollama.chats[-1] and r.json()["choices"][0]["finish_reason"] == "stop"
+
+
+def test_tool_calling_errors(client):
+    make_model(client, "agent", backend="ollama", ref="llama3.2:1b")
+    make_model(client, "echoer")
+    ask = [{"role": "user", "content": "hi"}]
+    bad = client.post("/v1/chat/completions", json={"model": "agent", "messages": ask, "tools": [{"name": "x"}]})
+    assert bad.status_code == 400 and "Each tool" in bad.json()["error"]["message"]
+    unknown = client.post("/v1/chat/completions", json={
+        "model": "agent", "messages": ask, "tools": [WEATHER_TOOL],
+        "tool_choice": {"type": "function", "function": {"name": "nope"}}})
+    assert unknown.status_code == 400
+    no_support = client.post("/v1/chat/completions", json={"model": "echoer", "messages": ask, "tools": [WEATHER_TOOL]})
+    assert no_support.status_code == 400 and "Ollama" in no_support.json()["error"]["message"]
+
+
+def test_tool_conversations_are_captured_but_not_turned_into_training_rows(client):
+    make_model(client, "agent", backend="ollama", ref="llama3.2:1b", capture=True)
+    make_model(client, "plain")
+    r = client.post("/v1/chat/completions", json={"model": "agent", "tools": [WEATHER_TOOL],
+                                                  "messages": [{"role": "user", "content": "Weather?"}]})
+    item = client.get("/api/interactions?model=agent").json()[0]
+    assert item["response"] == '[tool call] get_weather({"city": "Paris"})'
+    client.patch(f"/api/interactions/{item['id']}", json={"rating": 1})
+    h = {"X-MyLLM-Capture": "1"}
+    r = client.post("/v1/chat/completions", headers=h, json={"model": "plain",
+                                                             "messages": [{"role": "user", "content": "hi"}]})
+    client.patch(f"/api/interactions/{r.headers['x-myllm-interaction-id']}", json={"rating": 1})
+    ds = client.post("/api/datasets/from-interactions", json={"name": "fb"})
+    assert ds.status_code == 201, ds.text
+    assert ds.json()["num_rows"] == 1 and ds.json()["stats"]["skipped"] == 1
