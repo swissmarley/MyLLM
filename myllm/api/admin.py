@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 from .. import __version__
 from ..backends.base import BackendError
 from ..security import create_api_key, require_admin
-from ..services import bundle, datasets as ds, registry, system
+from ..services import bundle, datasets as ds, maintenance, registry, system
 
 router = APIRouter(prefix="/api", tags=["Management"], dependencies=[Depends(require_admin)])
 
@@ -150,7 +150,16 @@ async def status(request: Request, refresh: bool = False):
         },
         "data_dir": str(platform.settings.data_dir),
         "disk_free_gb": round(shutil.disk_usage(platform.settings.data_dir).free / 1024**3, 1),
+        "maintenance": getattr(request.app.state, "maintenance", None),
     }
+
+
+@router.post("/maintenance/resync-ollama")
+async def resync_ollama(request: Request):
+    """Re-import fine-tuned models missing from Ollama and pull missing base models (e.g. after a restore)."""
+    result = await maintenance.resync_ollama(_platform(request))
+    request.app.state.maintenance["ollama_resync"] = result
+    return result
 
 
 # ---------------------------------------------------------------------------- models
@@ -335,6 +344,8 @@ async def get_dataset(dataset_id: int, request: Request, limit: int = Query(20, 
 @router.get("/datasets/{dataset_id}/download")
 async def download_dataset(dataset_id: int, request: Request):
     dataset = ds.get(_platform(request).db, dataset_id)
+    if not Path(dataset["path"]).exists():
+        raise registry.NotFound(f"The file of dataset '{dataset['name']}' is missing ({dataset['path']})")
     return FileResponse(dataset["path"], media_type="application/x-ndjson",
                         filename=f"{dataset['name'].replace(' ', '_')}.jsonl")
 

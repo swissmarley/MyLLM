@@ -18,7 +18,7 @@ from .api import admin, openai
 from .backends.base import BackendError
 from .config import Settings
 from .platform import Platform
-from .services import system
+from .services import maintenance, system
 from .services.jobs import JobRunner
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -36,8 +36,16 @@ def create_app(settings: Settings | None = None, ollama_transport=None) -> FastA
         app.state.settings = settings
         app.state.db = platform.db
         app.state.runner = runner
+        # after a restore / move: fix stored paths, then put missing models back into Ollama (in the background)
+        app.state.maintenance = {"repaired_paths": maintenance.repair_paths(platform), "ollama_resync": None}
+
+        async def resync() -> None:
+            app.state.maintenance["ollama_resync"] = {"running": True}
+            app.state.maintenance["ollama_resync"] = await maintenance.resync_on_startup(platform)
+
         await runner.start()
         probe = asyncio.create_task(system.training_environment(settings.python_executable))
+        resync_task = asyncio.create_task(resync())
         log.info("MyLLM %s ready - data dir %s", __version__, settings.data_dir)
         if (settings.data_dir / "admin_token").exists() and not os.environ.get("MYLLM_ADMIN_TOKEN"):
             log.info("Admin token: run 'myllm token' or read %s", settings.data_dir / "admin_token")
@@ -45,6 +53,7 @@ def create_app(settings: Settings | None = None, ollama_transport=None) -> FastA
             yield
         finally:
             probe.cancel()
+            resync_task.cancel()
             await runner.stop()
             await platform.close()
 

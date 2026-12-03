@@ -258,8 +258,22 @@ routes.overview = async () => {
     [c.versions > c.models, `<a href="#/training">Fine-tune</a> a new version, <a href="#/evals">evaluate</a> it and promote the winner.`],
   ];
   const maxDay = Math.max(1, ...usage.by_day.map((d) => d.requests));
+  // after a restore / move: what MyLLM fixed by itself, and what it could not
+  const m = status.maintenance || {}, rs = m.ollama_resync || {};
+  const restored = [
+    m.repaired_paths ? `${m.repaired_paths} stored path(s) moved to this data folder` : "",
+    rs.running ? "checking Ollama for missing models…" : "",
+    rs.reimported?.length ? `re-imported into Ollama: ${rs.reimported.map(esc).join(", ")}` : "",
+    rs.pulled?.length ? `downloaded again: ${rs.pulled.map(esc).join(", ")}` : "",
+    rs.skipped ? esc(rs.skipped) : "",
+  ].filter(Boolean);
+  const failedRestore = (rs.failed || []).map((f) => `${esc(f.ref)}: ${esc(f.error)}`);
   view().innerHTML = `
     ${pageHead("Overview", `MyLLM ${esc(status.version)} · data in <code>${esc(status.data_dir)}</code> · ${status.disk_free_gb} GB free`)}
+    ${restored.length || failedRestore.length ? `<div class="card" style="margin-bottom:16px"><h2>Restore check</h2>
+      ${restored.map((x) => `<div class="small">✅ ${x}</div>`).join("")}
+      ${failedRestore.map((x) => `<div class="small error">⚠️ ${x}</div>`).join("")}
+      ${failedRestore.length ? `<button class="btn small" id="resync" style="margin-top:8px">Try again</button>` : ""}</div>` : ""}
     <div class="grid cols-4">
       ${[["Models", c.models], ["Versions", c.versions], ["Requests (24h)", c.requests_24h], ["Active jobs", c.jobs_active]]
         .map(([l, v]) => `<div class="card stat"><div class="label">${l}</div><div class="value">${fmt.num(v)}</div></div>`).join("")}
@@ -286,6 +300,12 @@ routes.overview = async () => {
         `<div style="height:${(d.requests / maxDay) * 100}%" data-tip="${esc(d.day)}: ${d.requests}"></div>`).join("")}</div>`
         : empty("No traffic yet.")}
     </div>`;
+  const resync = $("#resync");
+  if (resync) resync.onclick = async () => {
+    resync.disabled = true; resync.textContent = "Working…";
+    await guard(() => api("/api/maintenance/resync-ollama", { method: "POST" }), "Done");
+    route();
+  };
 };
 
 // ------------------------------------------------------------------ playground

@@ -591,6 +591,7 @@ async def register_model(
             try:
                 await platform.ollama.import_directory(name, gguf, **profile)
                 backend, ref = "ollama", name
+                source = {**source, "gguf": str(gguf)}  # lets a restore re-create the Ollama model later
             except BackendError as exc:
                 problems.append(f"Ollama rejected the GGUF file: {exc}")
         if backend is None and model_dir is not None:

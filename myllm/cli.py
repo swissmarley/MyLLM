@@ -33,11 +33,17 @@ def main(argv: list[str] | None = None) -> int:
     backup = sub.add_parser("backup", help="write a .tar.gz with the database, datasets and trained models")
     backup.add_argument("--output", default=None, help="archive path (default: ./myllm-backup-<date>.tar.gz)")
 
+    restore = sub.add_parser("restore", help="unpack a backup into MYLLM_DATA_DIR (stop the server first)")
+    restore.add_argument("archive")
+    restore.add_argument("--force", action="store_true", help="replace a non-empty data folder (kept aside)")
+
     args = parser.parse_args(argv)
     settings = Settings.from_env()
 
     if args.command == "backup":
         return _backup(settings, args.output)
+    if args.command == "restore":
+        return _restore(settings, args.archive, args.force)
 
     if args.command == "serve":
         import uvicorn
@@ -106,7 +112,53 @@ def _backup(settings: Settings, output: str | None) -> int:
                     continue
                 tar.add(entry, arcname=f"data/{entry.name}")
     print(f"Backup written to {target} ({target.stat().st_size / 1024**2:.1f} MB)")
-    print("Restore: stop MyLLM, extract the archive and point MYLLM_DATA_DIR at the extracted data/ folder.")
+    print("Restore it with: myllm restore <archive>  (MYLLM_DATA_DIR = where the data should live; stop MyLLM first)")
+    print("Base models are not in the backup: MyLLM pulls them again and re-imports your fine-tunes into Ollama.")
+    return 0
+
+
+def _restore(settings: Settings, archive_path: str, force: bool) -> int:
+    """Unpack a backup into the data folder. Paths and Ollama models are fixed when MyLLM next starts."""
+    import shutil
+    import tempfile
+    from datetime import datetime
+    from pathlib import Path
+
+    from .services.jobs import JobError, safe_extract
+
+    archive = Path(archive_path).expanduser().resolve()
+    if not archive.is_file():
+        print(f"No such file: {archive}", file=sys.stderr)
+        return 1
+    data = settings.data_dir
+    if data.exists() and any(data.iterdir()):
+        if not force:
+            print(f"{data} is not empty. Stop MyLLM and run again with --force: the current data folder is kept "
+                  f"next to it as '{data.name}.before-restore-<date>'.", file=sys.stderr)
+            return 1
+        aside = data.with_name(f"{data.name}.before-restore-{datetime.now():%Y%m%d-%H%M%S}")
+        data.rename(aside)
+        print(f"Current data moved to {aside}")
+    data.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".myllm-restore-", dir=data.parent))
+    try:
+        try:
+            safe_extract(archive, staging)
+        except JobError as exc:
+            print(f"Not restored: {exc}", file=sys.stderr)
+            return 1
+        source = staging / "data"
+        if not (source / "myllm.db").exists():
+            print("Not restored: this is not a MyLLM backup (no data/myllm.db inside)", file=sys.stderr)
+            return 1
+        if data.exists():
+            data.rmdir()  # empty, checked above
+        shutil.move(str(source), str(data))
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    print(f"Restored into {data}.")
+    print("Start MyLLM: it fixes stored paths and puts missing models back into Ollama by itself "
+          "(progress on the Overview page).")
     return 0
 
 

@@ -179,6 +179,9 @@ def get(db: Database, dataset_id: int) -> dict[str, Any]:
 
 
 def read_rows(dataset: dict[str, Any], limit: int | None = None) -> list[dict[str, Any]]:
+    if not Path(dataset["path"]).exists():
+        raise NotFound(f"The file of dataset '{dataset['name']}' is missing ({dataset['path']}). "
+                       "Was the data folder moved or restored only in part?")
     rows = []
     with open(dataset["path"], encoding="utf-8") as fh:
         for line in fh:
