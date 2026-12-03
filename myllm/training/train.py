@@ -564,17 +564,24 @@ def ensure_llama_cpp(path: Path, ref: str | None = None) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_name(path.name + ".partial")
     branch = ["--branch", ref] if ref else []
+    sparse = ["git", "-C", str(partial), "sparse-checkout", "set", "conversion", "gguf-py"]
     attempts = [
-        (["git", "clone", "--depth", "1", "--filter=blob:none", "--sparse", *branch, LLAMA_CPP_REPO, str(partial)],
-         ["git", "-C", str(partial), "sparse-checkout", "set", "conversion", "gguf-py"]),
-        (["git", "clone", "--depth", "1", *branch, LLAMA_CPP_REPO, str(partial)], None),
+        [["git", "clone", "--depth", "1", "--filter=blob:none", "--sparse", *branch, LLAMA_CPP_REPO, str(partial)],
+         sparse],
+        [["git", "clone", "--depth", "1", *branch, LLAMA_CPP_REPO, str(partial)]],
     ]
+    if ref and re.fullmatch(r"[0-9a-f]{7,40}", ref):
+        # a commit, e.g. the llama.cpp build bundled in an older Ollama ("llama-server --version" shows it):
+        # history without file contents, then only the converter's files at that commit
+        attempts.insert(0, [["git", "clone", "--filter=tree:0", "--no-checkout", "--sparse", LLAMA_CPP_REPO,
+                             str(partial)], sparse, ["git", "-C", str(partial), "checkout", "-q", ref]])
     last = ""
-    for clone, sparse in attempts:
+    for steps in attempts:
         shutil.rmtree(partial, ignore_errors=True)
-        proc = subprocess.run(clone, capture_output=True, text=True)
-        if proc.returncode == 0 and sparse:
-            proc = subprocess.run(sparse, capture_output=True, text=True)
+        for step in steps:
+            proc = subprocess.run(step, capture_output=True, text=True)
+            if proc.returncode != 0:
+                break
         if proc.returncode == 0 and (partial / "convert_hf_to_gguf.py").exists():
             shutil.rmtree(path, ignore_errors=True)
             partial.rename(path)
@@ -608,6 +615,8 @@ def convert_to_gguf(model_dir: Path, outfile: Path, outtype: str = "q8_0", llama
         base = str(json.loads(meta_file.read_text()).get("base_model") or "").rstrip("/").split("/")[-1]
         if base:
             cmd += ["--model-name", f"{base}-myllm"]
+    if mtp_declared_without_weights(Path(model_dir)) and "--no-mtp" in (llama / "convert_hf_to_gguf.py").read_text():
+        cmd.append("--no-mtp")
     proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
     if proc.returncode != 0 or not Path(outfile).exists():
         Path(outfile).unlink(missing_ok=True)  # never leave a half-written GGUF behind
@@ -629,9 +638,23 @@ def gguf_memory_estimate(model_dir: Path) -> int | None:
     plus ~2 GB for Python and libraries. Measured on Gemma 4 E2B, whose 2.35 billion-value per-layer embedding
     table makes the converter need ~16 GB although the model is only 10 GB on disk.
     """
+    largest = 0
+    headers = safetensors_headers(model_dir)
+    if headers is None:
+        return None
+    for name, info in headers.items():
+        numel = 1
+        for dim in info.get("shape", []):
+            numel *= int(dim)
+        largest = max(largest, numel)
+    return largest * 6 + 2 * 1024**3 if largest else None
+
+
+def safetensors_headers(model_dir: Path) -> dict[str, dict] | None:
+    """Tensor name -> dtype/shape for every *.safetensors file in a folder, read from the headers only."""
     import struct
 
-    largest = 0
+    tensors: dict[str, dict] = {}
     for path in Path(model_dir).glob("*.safetensors"):
         try:
             with open(path, "rb") as fh:
@@ -639,14 +662,26 @@ def gguf_memory_estimate(model_dir: Path) -> int | None:
                 header = json.loads(fh.read(size))
         except (OSError, ValueError, struct.error):
             return None
-        for name, info in header.items():
-            if name == "__metadata__":
-                continue
-            numel = 1
-            for dim in info.get("shape", []):
-                numel *= int(dim)
-            largest = max(largest, numel)
-    return largest * 6 + 2 * 1024**3 if largest else None
+        tensors.update({k: v for k, v in header.items() if k != "__metadata__"})
+    return tensors
+
+
+def mtp_declared_without_weights(model_dir: Path) -> bool:
+    """True for a Qwen3.5/3.8 model whose config declares a multi-token-prediction block that is not in the files.
+
+    transformers drops the mtp.* weights when it loads these models, so every fine-tune saved by it lacks them. The
+    converter must then be told (--no-mtp), or the GGUF announces an extra layer: Ollama 0.40 tolerates that, older
+    llama.cpp builds refuse the file ("tensor 'blk.N.attn_norm.weight' not found").
+    """
+    try:
+        config = json.loads((Path(model_dir) / "config.json").read_text())
+    except (OSError, ValueError):
+        return False
+    declared = any(int(c.get("mtp_num_hidden_layers") or 0) > 0 for c in (config, config.get("text_config") or {}))
+    if not declared:
+        return False
+    names = safetensors_headers(model_dir) or {}
+    return bool(names) and not any(n.startswith(("mtp.", "model.mtp.")) or ".mtp." in n for n in names)
 
 
 def make_archive(output_dir: Path, extra: list[Path]) -> Path:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Any, AsyncIterator
 
@@ -25,6 +26,25 @@ _OPTION_MAP = {
 }
 
 _CHUNK = 4 * 1024 * 1024
+
+# Ollama formats newer families with built-in code ("renderers") instead of a chat template. First release that
+# knows each one, from the "requires" field of Ollama's official models (qwen3.5 / qwen3.6: 0.30.0, gemma4: 0.30.9,
+# qwen3.8: 0.32.12), and an older renderer of the same architecture to use on an Ollama that is too old.
+RENDERER_MIN_VERSION = {"qwen3.5": (0, 30, 0), "gemma4": (0, 30, 9), "qwen3.8": (0, 32, 12)}
+RENDERER_FALLBACK = {"qwen3.8": "qwen3.5"}
+
+
+def parse_version(text: str | None) -> tuple[int, int, int] | None:
+    """'0.32.11' -> (0, 32, 11); None if unknown or a development build ('0.0.0')."""
+    match = re.match(r"\s*v?(\d+)\.(\d+)(?:\.(\d+))?", text or "")
+    if not match:
+        return None
+    version = tuple(int(x or 0) for x in match.groups())
+    return None if version == (0, 0, 0) else version  # type: ignore[return-value]
+
+
+def _dotted(version: tuple[int, ...]) -> str:
+    return ".".join(map(str, version))
 
 
 def to_options(params: dict[str, Any]) -> dict[str, Any]:
@@ -183,6 +203,36 @@ class OllamaBackend(Backend):
         response = await self._request("GET", "/api/tags")
         return response.json().get("models", [])
 
+    async def version(self) -> str | None:
+        try:
+            response = await self._client.get("/api/version", timeout=5.0)
+            response.raise_for_status()
+            return str(response.json().get("version") or "") or None
+        except Exception:  # noqa: BLE001
+            return None
+
+    async def fit_renderer(self, renderer: str | None) -> tuple[str | None, str | None]:
+        """The renderer to use with this Ollama: an older one of the same family if this Ollama predates it
+        (Qwen3.8 -> Qwen3.5 before 0.32.12), plus a note saying so."""
+        if not renderer:
+            return renderer, None
+        raw = await self.version()
+        current = parse_version(raw)
+        if current is None:
+            return renderer, None
+        chosen = renderer
+        while chosen in RENDERER_FALLBACK and current < RENDERER_MIN_VERSION.get(chosen, (0, 0, 0)):
+            chosen = RENDERER_FALLBACK[chosen]
+        needed = RENDERER_MIN_VERSION.get(renderer, (0, 0, 0))
+        if chosen != renderer:
+            return chosen, (f"Ollama {raw} predates the '{renderer}' chat format (Ollama {_dotted(needed)}+), "
+                            f"so the model uses '{chosen}' instead; update Ollama and retrain/re-import for the "
+                            f"exact format")
+        if current < RENDERER_MIN_VERSION.get(chosen, (0, 0, 0)):
+            return chosen, (f"Ollama {raw} is older than {_dotted(RENDERER_MIN_VERSION[chosen])}, which this model "
+                            f"family needs: update Ollama if the model does not load")
+        return chosen, None
+
     async def health(self) -> BackendHealth:
         try:
             response = await self._client.get("/api/version", timeout=5.0)
@@ -251,9 +301,19 @@ class OllamaBackend(Backend):
         if data.get("error"):
             raise BackendError("Ollama: " + str(data["error"]))
 
+    async def try_model(self, name: str) -> None:
+        """Have the model answer one token: BackendError if Ollama cannot load or format it. Loading alone would
+        miss a chat format this Ollama does not know (it accepts any renderer name when creating the model)."""
+        await self._request("POST", "/api/chat", json={
+            "model": name, "messages": [{"role": "user", "content": "Hi"}], "stream": False, "think": False,
+            "options": {"num_predict": 1}, "keep_alive": self.keep_alive})
+
     async def import_directory(self, name: str, directory: Path, *, renderer: str | None = None,
-                               parser: str | None = None) -> None:
-        """Import a Hugging Face (safetensors) model directory or a single .gguf into Ollama."""
+                               parser: str | None = None) -> str | None:
+        """Import a Hugging Face (safetensors) model directory or a single .gguf into Ollama.
+
+        Returns a note when the chat format had to be adapted to an older Ollama, else None.
+        """
         directory = Path(directory)
         if directory.is_file():
             files = {directory.name: await self.push_blob(directory)}
@@ -272,7 +332,9 @@ class OllamaBackend(Backend):
             files = {}
             for path in candidates:
                 files[path.name] = await self.push_blob(path)
+        renderer, note = await self.fit_renderer(renderer)
         await self.create_model(name, files=files, renderer=renderer, parser=parser)
+        return note
 
 
 def ollama_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:

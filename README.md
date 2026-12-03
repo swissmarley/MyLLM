@@ -15,7 +15,7 @@ so every app, SDK and tool that works with OpenAI works with your models.
 | | |
 |---|---|
 | **Develop** | Create models on top of open-weight bases (Qwen, Llama, Gemma, Mistral, Phi…) with a system prompt and parameters. Every change is a numbered **version**; one version is **prod**. |
-| **Serve** | OpenAI-compatible `/v1/chat/completions` (streaming), `/v1/completions`, `/v1/embeddings`, `/v1/models`, API keys, usage tracking. |
+| **Serve** | OpenAI-compatible `/v1/chat/completions` (streaming, tool calling, images, reasoning), `/v1/completions`, `/v1/embeddings`, `/v1/models`, API keys, usage tracking. |
 | **Train** | LoRA / QLoRA / full fine-tuning on your data, run on this server or – with one click – as a **remote bundle** for a free or rented GPU. Results are imported back as a new version. |
 | **Evaluate** | Run evaluation sets against several versions side by side: reference scores (exact / contains / token-F1), rule checks (contains / regex / length) and an optional **LLM judge**. |
 | **Iterate** | Chats from the playground (and, if you enable it, from the API) are saved; rate them 👍/👎 or write the ideal answer, turn them into a dataset, fine-tune, evaluate, and **auto-promote** the new version only if it beats production. |
@@ -125,6 +125,20 @@ naming the exact version that answered.
 Works with Open WebUI, LibreChat, Continue, n8n, LangChain, LlamaIndex and anything else that speaks the OpenAI API.
 Interactive API docs: <http://localhost:8000/docs>.
 
+**Tool calling** (models served by Ollama that support tools – Qwen 2.5+, Llama 3.1+, Gemma 4, …): send `tools`
+and optionally `tool_choice` (`auto`, `none` or `{"type": "function", "function": {"name": …}}`) exactly as with
+OpenAI. The model answers with `tool_calls` (`finish_reason: "tool_calls"`, also when streaming); run the tool
+and send its result back as a `{"role": "tool", "tool_call_id": …, "content": …}` message. Agent frameworks work
+unchanged. Tool conversations are not turned into training data.
+
+**Images** (vision models served by Ollama, e.g. Gemma 4, Qwen3.5/3.8): use OpenAI's content parts
+`{"type": "image_url", "image_url": {"url": …}}` with a `data:` URL or an `http(s)` URL, which MyLLM downloads
+itself (public addresses only, redirects re-checked, at most `MYLLM_MAX_IMAGE_MB` per image and 16 per request).
+The playground has a 📎 button. Saved chats keep the text and an `[image]` marker, never the pixels.
+
+**Reasoning models** (Qwen3.x, Gemma 4, …) return their thinking separately as `reasoning_content`; switch it off
+with `"reasoning_effort": "none"` or `"think": false` (see below).
+
 ---
 
 ## Fine-tuning
@@ -153,11 +167,26 @@ and progress/loss curves are streamed live to the dashboard.
 **After training** the merged model is converted to **GGUF** (8-bit `q8_0` by default) with llama.cpp's official
 converter and imported into Ollama as `myllm-<model>:v<N>`, then registered as a new version. Why GGUF: recent
 Ollama releases only import raw safetensors through their MLX engine, which most Linux servers don't have, while
-GGUF imports everywhere (and Ollama picks up the chat template from it). The converter is downloaded once with
-`git` (a ~5 MB sparse checkout) into `<data>/tools/llama.cpp`. If conversion fails, MyLLM tries Ollama's direct
-safetensors import, and as a last resort serves the folder with transformers (`hf` backend) – the job page says
-which path was taken. You can also convert any model folder by hand:
+GGUF imports everywhere (and Ollama picks up the chat template from it). Ollama 0.40 no longer accepts LoRA
+adapters, so the adapter is always merged first. The converter is downloaded once with `git` (a ~5 MB sparse
+checkout) into `<data>/tools/llama.cpp`. Every import is then **tried once** (a one-token answer), because Ollama
+accepts files it cannot run and would only fail at the first chat. If conversion or that try fails, MyLLM tries
+Ollama's direct safetensors import, and as a last resort serves the folder with transformers (`hf` backend) – the
+job page says which path was taken and why. You can also convert any model folder by hand:
 `python myllm/training/train.py --gguf-only path/to/model --outtype q8_0`.
+
+* **Memory for the GGUF export**: llama.cpp's converter expands the largest tensor to float32, so it needs far
+  more RAM than the model's size suggests – Gemma 4 E2B (10 GB on disk) needs ~16 GB. MyLLM estimates this from
+  the file headers and refuses up front instead of letting the kernel kill a process; the model is then served
+  with transformers. Convert on a bigger machine (a remote training bundle does it on the GPU box) or set
+  `MYLLM_GGUF_IGNORE_MEMORY=1` to try anyway.
+* **Precision**: *auto* uses bf16/fp16 on GPUs and fp32 on CPU, unless fp32 would not fit in RAM – then bf16
+  (that is how Gemma 4 E2B fine-tunes on a 15 GB CPU-only machine). It can be forced in the training form.
+* **Test prompts**: up to 8 prompts answered by the trained model at the end of the job, shown on the job page –
+  a quick look at what it learned before you evaluate or promote it.
+* **Mix your data**: a dataset that only teaches one thing (say, the assistant's name) makes small models answer
+  with that to *everything* – a Gemma 4 E2B trained only on persona lines replied "My name is Marlowe" to
+  "What is the capital of France?". Add ordinary question/answer pairs next to the new behaviour.
 
 Attach an evaluation set and tick *auto-promote*: the new version is evaluated against production and promoted
 only if it scores at least as well.
@@ -184,11 +213,25 @@ For gated base models (Llama, Gemma) accept the licence on Hugging Face and set 
   Qwen3.8's template also adds a default system preamble ("Reasoning effort is set to xhigh…").
 * **Sizes**: Gemma 4 comes as E2B, E4B, 12B, 26B-A4B (MoE) and 31B; Qwen3.8 starts at 27B. Gemma 4 E2B/E4B run
   in Ollama on a CPU; Qwen3.8-27B needs ~17 GB (4-bit) to serve and a 48 GB GPU for QLoRA.
+* **No MTP block in fine-tunes**: Qwen3.5/3.8 checkpoints include a multi-token-prediction block that
+  transformers drops when loading, so fine-tunes do not have it. MyLLM tells the converter (`--no-mtp`); without
+  that, the GGUF announces a layer that is not there and older llama.cpp builds refuse it.
+* **Ollama version**: keep Ollama up to date. The official models need Ollama 0.30.9+ (Gemma 4), 0.30.0+
+  (Qwen3.5/3.6) and 0.32.12+ (Qwen3.8). On an older Ollama, MyLLM gives Qwen3.8 fine-tunes the `qwen3.5` format
+  and says so on the job: Ollama 0.32.11 accepts the name `qwen3.8` but then fails every chat with
+  `unknown renderer "qwen3.8"`. The GGUF file has to match too: tested with Ollama 0.32.11, a Gemma 4 GGUF from
+  the current converter works, while a Qwen3.8 one cannot be read (the tensor layout changed in llama.cpp since).
+  MyLLM notices this at import and serves the model with transformers instead. Setting `MYLLM_LLAMA_CPP_REF` to
+  the llama.cpp commit inside that Ollama (`/usr/lib/ollama/llama-server --version` in its container prints it;
+  `0b1bad14f` for 0.32.11) made the Qwen3.8 export work there, but that older converter could not read Gemma 4's
+  current configuration – updating Ollama fixes both.
 
-Verified with real Ollama 0.40.19: `gemma4:e2b` chat/streaming/reasoning through MyLLM, and for both
-architectures (real configs and tokenizers, tiny random weights) the whole path LoRA → merge → GGUF → Ollama
-import with the right renderer → chat (`tests/test_integration_real.py`). A fine-tune of the real Qwen3.8-27B
-weights on a GPU has not been run yet.
+Verified with real Ollama 0.40.19: `gemma4:e2b` chat/streaming/reasoning/tool calling/images through MyLLM, and
+for both architectures (real configs and tokenizers, tiny random weights) the whole path LoRA → merge → GGUF →
+Ollama import with the right renderer → chat (`tests/test_integration_real.py`); the same with Ollama 0.32.11 as
+described above. A real Gemma 4 E2B LoRA fine-tune ran on CPU (bf16) and was served with transformers (its GGUF
+export needs ~16 GB of RAM). A fine-tune of the real Qwen3.8-27B or Gemma 4 E4B weights on a GPU has not been
+run yet.
 
 ---
 
@@ -215,6 +258,12 @@ CSV needs `prompt,completion` (or `instruction,output`) columns. Invalid rows ar
 The score of an answer is the LLM judge's grade if a judge model is selected, otherwise token-F1 against the
 reference, averaged with the rule checks.
 
+**Choosing a judge**: use a model at least as strong as the ones it grades, ideally a bigger one. Measured on a
+small general-knowledge set with a reference answer per question: `qwen2.5:0.5b` gave 10/10 to plainly wrong
+answers, so it is useless as a judge; `gemma4:e2b` grades correct answers reliably (10/10, short ones included)
+but is lenient with some wrong ones (a wrong number got 4/10, a wrong planet 7/10, a wrong author 1/10). The evaluation page shows each raw
+judge reply next to its score, so you can check how your judge behaves before trusting its averages.
+
 ---
 
 ## Running it 24/7
@@ -222,7 +271,8 @@ reference, averaged with the rule checks.
 * **Restarts** – both containers use `restart: unless-stopped` and health checks, so they come back after
   crashes and reboots. Without Docker use `deploy/myllm.service` (systemd, `Restart=always`).
   Job state is stored in SQLite: queued jobs survive restarts, a job interrupted by a restart is marked failed
-  and can be retried with one click.
+  ("Interrupted because the server was stopped") and can be retried with one click. A training process whose
+  server died stops by itself instead of holding the GPU.
 * **Access from anywhere** – by default the port is bound to `127.0.0.1`. Safe options to reach it remotely:
   [Tailscale](https://tailscale.com) (private network between your devices; `tailscale serve 8000` adds HTTPS),
   or a Cloudflare Tunnel / a reverse proxy with HTTPS (Caddy, nginx) if you want a public URL. Set
@@ -230,7 +280,18 @@ reference, averaged with the rule checks.
 * **Backups** – `myllm backup` (or `docker compose exec myllm myllm backup --output /data/backup.tar.gz`) writes
   a consistent snapshot of the database, datasets, jobs and trained models. Base models in Ollama can always be
   downloaded again; your fine-tunes are inside the backup.
+* **Restore / move to a new machine** – stop MyLLM, run `myllm restore backup.tar.gz` (it refuses a non-empty data
+  folder unless you add `--force`, which moves the old one aside), start it again. On startup MyLLM fixes the
+  stored paths and brings Ollama back in line: fine-tunes are re-imported from the GGUF files in the backup and
+  base models are pulled again. The overview page shows the result (*Restore check*, with a button to run it
+  again; API: `POST /api/maintenance/resync-ollama`).
 * **Keep models warm** – `OLLAMA_KEEP_ALIVE` (e.g. `24h` or `-1`) controls how long models stay loaded.
+* **Many users at once** – MyLLM itself is not the bottleneck: with the test backend it served 2,000 requests
+  from 50 concurrent clients at ~325 req/s (p50 0.09 s) on a 4-core machine. The model is: on that CPU,
+  `qwen2.5:0.5b` handled 8 concurrent chats at 1.4 req/s with a p95 of 27 s, because Ollama answers requests to a
+  model one after another unless you set `OLLAMA_NUM_PARALLEL` (on a GPU with spare memory, 2–4 is a good start).
+  The dashboard stayed responsive throughout (5 ms median). Measure your own setup with
+  `python scripts/loadtest.py --key sk-myllm-... --model my-assistant --requests 200 --concurrency 20`.
 
 ---
 
@@ -254,8 +315,11 @@ Environment variables (all optional):
 | `MYLLM_CORS_ORIGINS` | – | comma-separated origins allowed to call the API from browsers |
 | `MYLLM_PYTHON` | current interpreter | Python used to run training jobs and the GGUF converter |
 | `MYLLM_GGUF_TYPE` | `q8_0` | GGUF precision for Ollama exports: `q8_0`, `f16`, `bf16`, `f32`, or `none` to skip conversion |
+| `MYLLM_GGUF_IGNORE_MEMORY` | – | `1` converts to GGUF even when the converter is estimated not to fit in RAM |
 | `MYLLM_LLAMA_CPP_DIR` | `<data>/tools/llama.cpp` | where llama.cpp's converter is downloaded |
-| `MYLLM_LLAMA_CPP_REF` | default branch | llama.cpp tag/branch to download (pin it for reproducible exports) |
+| `MYLLM_LLAMA_CPP_REF` | default branch | llama.cpp tag, branch or commit for the converter (each one gets its own folder); pin it for reproducible exports or to match an older Ollama |
+| `MYLLM_IMAGE_URLS` | `public` | images given by `http(s)` URL: `public` downloads them (public addresses only), `off` accepts only `data:` URLs |
+| `MYLLM_MAX_IMAGE_MB` | `20` | largest accepted image |
 | `HF_TOKEN`, `HF_HOME` | – | Hugging Face credentials / cache location |
 
 ## Security
@@ -263,6 +327,8 @@ Environment variables (all optional):
 * The dashboard and `/api/*` require the admin token; `/v1/*` accepts API keys (stored as SHA-256 hashes,
   shown once) or the admin token. Keys can be revoked at any time.
 * Uploaded archives are extracted with path-traversal and link checks.
+* Image URLs in chat requests are only fetched from public addresses (no localhost, private networks or cloud
+  metadata endpoints, also after redirects), with a size limit; `MYLLM_IMAGE_URLS=off` disables fetching.
 * Conversations are only stored when you chat in the playground with *Save chats* on, or when you enable
   *capture* on a model. Everything stays on your machine.
 * Use HTTPS (Tailscale, a tunnel or a reverse proxy) before exposing the server beyond your own machine.
@@ -277,6 +343,7 @@ myllm token                         print the admin token
 myllm key create NAME | key list    manage API keys
 myllm train --config cfg.json       run the trainer directly (same as training/train.py)
 myllm backup [--output FILE]        snapshot everything into a .tar.gz
+myllm restore FILE [--force]        unpack a backup into the data folder (server stopped)
 ```
 
 ## Development
@@ -300,10 +367,13 @@ MYLLM_IT_OLLAMA_URL=http://127.0.0.1:11434 MYLLM_IT_HF_BASE=HuggingFaceTB/SmolLM
 ```
 
 It pulls `qwen2.5:0.5b` and `all-minilm`, chats (streaming and not) through MyLLM and through the official
-OpenAI SDK against a live server, fine-tunes the base model on CPU to learn a new name, exports it to GGUF,
-imports it into Ollama, checks that the answer changed, evaluates and auto-promotes it, and repeats the
-remote-bundle round trip with real weights. Last verified with Ollama 0.40.19, SmolLM2-135M-Instruct and
-Qwen2.5-0.5B-Instruct, transformers 5.25 and PEFT 0.22.
+OpenAI SDK against a live server, runs a tool-calling loop, fine-tunes the base model on CPU to learn a new name,
+exports it to GGUF, imports it into Ollama, checks that the answer changed, evaluates and auto-promotes it,
+repeats the remote-bundle round trip with real weights, and runs the Qwen3.8 / Gemma 4 architecture pipeline.
+`MYLLM_IT_VISION_MODEL=gemma4:e2b` adds a test with a real image (~5 GB download);
+`MYLLM_IT_LLAMA_CPP_REF` pins the converter for an older Ollama. Last verified with Ollama 0.40.19 (and the
+architecture pipeline with 0.32.11), SmolLM2-135M-Instruct and Qwen2.5-0.5B-Instruct, transformers 5.25 and
+PEFT 0.22.
 
 ```
 myllm/

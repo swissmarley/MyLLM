@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import sys
 from dataclasses import dataclass, field
@@ -66,7 +67,11 @@ class Settings:
 
     @property
     def llama_cpp_dir(self) -> Path:
-        return self.llama_cpp_dir_override or self.data_dir / "tools" / "llama.cpp"
+        if self.llama_cpp_dir_override:
+            return self.llama_cpp_dir_override
+        # one folder per pinned version, so that changing MYLLM_LLAMA_CPP_REF takes effect
+        ref = re.sub(r"[^A-Za-z0-9._-]", "_", self.llama_cpp_ref)
+        return self.data_dir / "tools" / (f"llama.cpp-{ref}" if ref else "llama.cpp")
 
     @property
     def gguf_enabled(self) -> bool:

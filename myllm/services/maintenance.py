@@ -108,7 +108,9 @@ async def resync_ollama(platform: Platform) -> dict[str, Any]:
                     raise JobError("its weights are not in the data folder")
                 arch, hint = model_identity(model_dir, gguf)
                 profile = ollama_chat_profile(arch, f"{hint} {(version.get('source') or {}).get('base_model') or ''}")
-                await ollama.import_directory(ref, gguf or model_dir, **profile)
+                note = await ollama.import_directory(ref, gguf or model_dir, **profile)
+                if note:
+                    log.warning("%s: %s", ref, note)
                 result["reimported"].append(ref)
             else:
                 async for event in ollama.pull(ref):

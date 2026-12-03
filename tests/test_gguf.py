@@ -32,11 +32,7 @@ def _client(settings, fake_ollama, tmp_path, converter_source):
     return TestClient(create_app(settings, ollama_transport=httpx.MockTransport(fake_ollama.handler)))
 
 
-def _hf_archive(with_gguf=False):
-    files = {"output/merged/config.json": b"{}", "output/merged/model.safetensors": b"w",
-             "output/merged/tokenizer.json": b"{}"}
-    if with_gguf:
-        files["output/model-q8_0.gguf"] = b"GGUF-from-remote"
+def _tar(files: dict[str, bytes]) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
         for name, data in files.items():
@@ -44,6 +40,22 @@ def _hf_archive(with_gguf=False):
             info.size = len(data)
             tar.addfile(info, io.BytesIO(data))
     return buf.getvalue()
+
+
+def _hf_archive(with_gguf=False):
+    files = {"output/merged/config.json": b"{}", "output/merged/model.safetensors": b"w",
+             "output/merged/tokenizer.json": b"{}"}
+    if with_gguf:
+        files["output/model-q8_0.gguf"] = b"GGUF-from-remote"
+    return _tar(files)
+
+
+def _family_archive(model_type: str, base_model: str) -> bytes:
+    """Remote-training artifacts of a fine-tune of base_model, with the GGUF already made."""
+    return _tar({"output/merged/config.json": json.dumps({"model_type": model_type}).encode(),
+                 "output/merged/model.safetensors": b"w",
+                 "output/merged/myllm_meta.json": json.dumps({"base_model": base_model}).encode(),
+                 "output/model-q8_0.gguf": b"GGUF-from-remote"})
 
 
 def _import(client, model_id, archive):
@@ -145,21 +157,48 @@ def test_import_sets_ollama_renderer_for_new_families(settings, fake_ollama, tmp
     with _client(settings, fake_ollama, tmp_path, FAKE_CONVERTER_FAIL) as client:
         client.headers["Authorization"] = "Bearer test-admin-token"
         model = make_model(client, "bot")
-        files = {"output/merged/config.json": json.dumps({"model_type": "gemma4"}).encode(),
-                 "output/merged/model.safetensors": b"w",
-                 "output/merged/myllm_meta.json": json.dumps({"base_model": "google/gemma-4-E4B-it"}).encode(),
-                 "output/model-q8_0.gguf": b"GGUF-from-remote"}
-        buf = io.BytesIO()
-        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
-            for name, data in files.items():
-                info = tarfile.TarInfo(name)
-                info.size = len(data)
-                tar.addfile(info, io.BytesIO(data))
-        job = _import(client, model["id"], buf.getvalue())
+        job = _import(client, model["id"], _family_archive("gemma4", "google/gemma-4-E4B-it"))
         assert job["status"] == "succeeded", job
         created = fake_ollama.created[-1]
         assert created["renderer"] == "gemma4" and created["parser"] == "gemma4"
         assert job["result"]["version"] == 2
+
+
+@pytest.mark.parametrize("version,renderer,warned", [
+    ("0.32.11", "qwen3.5", True),   # last release before the qwen3.8 renderer: same architecture, older format
+    ("0.32.12", "qwen3.8", False),
+    ("0.40.19", "qwen3.8", False),
+    ("0.0.0", "qwen3.8", False),    # development build: version unknown, ask for the exact format
+])
+def test_qwen38_format_follows_the_ollama_version(settings, fake_ollama, tmp_path, version, renderer, warned):
+    fake_ollama.version = version
+    with _client(settings, fake_ollama, tmp_path, FAKE_CONVERTER_FAIL) as client:
+        client.headers["Authorization"] = "Bearer test-admin-token"
+        model = make_model(client, "bot")
+        job = _import(client, model["id"], _family_archive("qwen3_5", "Qwen/Qwen3.8-27B"))
+        assert job["status"] == "succeeded" and job["result"]["backend"] == "ollama", job
+        assert fake_ollama.created[-1]["renderer"] == renderer and fake_ollama.created[-1]["parser"] == "qwen3.5"
+        assert ("predates the 'qwen3.8' chat format" in (job["result"].get("warning") or "")) is warned
+
+
+def test_chat_format_unknown_to_ollama_is_caught_at_import(settings, fake_ollama, tmp_path):
+    """A build whose version says nothing (0.0.0) and that lacks qwen3.8: Ollama accepts the model, chats fail."""
+    pytest.importorskip("transformers")
+    fake_ollama.renderers = {"qwen3.5", "gemma4"}
+    with _client(settings, fake_ollama, tmp_path, FAKE_CONVERTER_FAIL) as client:
+        client.headers["Authorization"] = "Bearer test-admin-token"
+        model = make_model(client, "bot")
+        job = _import(client, model["id"], _family_archive("qwen3_5", "Qwen/Qwen3.8-27B"))
+        assert job["status"] == "succeeded" and job["result"]["backend"] == "hf", job
+        assert 'unknown renderer "qwen3.8"' in job["result"]["warning"]
+        assert "does not know this model family's chat format yet: update Ollama" in job["result"]["warning"]
+
+
+def test_parse_ollama_version():
+    from myllm.backends.ollama import parse_version
+
+    assert parse_version("0.32.11") == (0, 32, 11) and parse_version("v0.40.19-rc1") == (0, 40, 19)
+    assert parse_version("0.5") == (0, 5, 0) and parse_version("0.0.0") is None and parse_version(None) is None
 
 
 def _train_module():
@@ -203,3 +242,94 @@ def test_cpu_precision_picks_bf16_only_when_fp32_does_not_fit(monkeypatch):
     assert train.cpu_precision(torch, "big") == torch.bfloat16
     monkeypatch.setattr(train, "checkpoint_bytes", lambda base: 300 * 1024**2)  # a small model
     assert train.cpu_precision(torch, "small") == torch.float32
+
+
+LOAD_ERROR = ("llama-server process has terminated: exit status 1: error loading model: check_tensor_dims: "
+              "tensor 'blk.0.ssm_beta.weight' not found")
+
+
+def test_gguf_ollama_cannot_load_is_caught_at_import(settings, fake_ollama, tmp_path):
+    """Old Ollama + GGUF from a newer converter: found while importing, not at the first chat."""
+    pytest.importorskip("transformers")
+    fake_ollama.version, fake_ollama.load_error = "0.32.11", LOAD_ERROR
+    with _client(settings, fake_ollama, tmp_path, FAKE_CONVERTER_FAIL) as client:
+        client.headers["Authorization"] = "Bearer test-admin-token"
+        model = make_model(client, "bot")
+        job = _import(client, model["id"], _family_archive("qwen3_5", "Qwen/Qwen3.8-27B"))
+        assert job["status"] == "succeeded", job
+        assert job["result"]["backend"] == "hf"  # neither the GGUF nor the safetensors import loads
+        warning = job["result"]["warning"]
+        assert "Ollama cannot run the GGUF file" in warning and "ssm_beta" in warning
+        assert "MYLLM_LLAMA_CPP_REF" in warning and "Ollama 0.32.11" in warning
+        assert "Ollama cannot run the safetensors folder" in warning
+        assert not [m for m in fake_ollama.models if m.startswith("myllm-")]  # unusable copies are removed
+
+
+def test_model_that_cannot_load_for_lack_of_memory_stays_on_ollama(settings, fake_ollama, tmp_path):
+    fake_ollama.load_error = "model requires more system memory (31.2 GiB) than is available (12.0 GiB)"
+    with _client(settings, fake_ollama, tmp_path, FAKE_CONVERTER_FAIL) as client:
+        client.headers["Authorization"] = "Bearer test-admin-token"
+        model = make_model(client, "bot")
+        job = _import(client, model["id"], _hf_archive(with_gguf=True))
+        assert job["status"] == "succeeded" and job["result"]["backend"] == "ollama", job
+        assert "could not run the model right now" in job["result"]["warning"]
+        assert job["result"]["ref"] in fake_ollama.models
+
+
+FAKE_CONVERTER_ARGS = textwrap.dedent('''
+    import argparse, json, pathlib, sys
+    p = argparse.ArgumentParser()
+    p.add_argument("model_dir"); p.add_argument("--outfile"); p.add_argument("--outtype")
+    p.add_argument("--model-name"); p.add_argument("--no-mtp", action="store_true")
+    a = p.parse_args()
+    pathlib.Path(a.outfile).write_text(json.dumps(sys.argv[1:]))
+''')
+
+
+def test_converter_skips_the_mtp_block_that_fine_tunes_do_not_have(tmp_path):
+    train = _train_module()
+    tools = tmp_path / "llama.cpp"
+    tools.mkdir()
+    (tools / "convert_hf_to_gguf.py").write_text(FAKE_CONVERTER_ARGS)
+    model = tmp_path / "merged"
+    model.mkdir()
+    (model / "config.json").write_text(json.dumps({"model_type": "qwen3_5",
+                                                    "text_config": {"mtp_num_hidden_layers": 1}}))
+    _fake_safetensors(model / "model.safetensors", {"model.language_model.layers.0.mlp.up_proj.weight": [8, 8]})
+    assert train.mtp_declared_without_weights(model)
+    args = json.loads(train.convert_to_gguf(model, tmp_path / "a.gguf", "q8_0", tools).read_text())
+    assert "--no-mtp" in args
+    # a checkpoint that still has its MTP weights (e.g. the original model) keeps them
+    _fake_safetensors(model / "model.safetensors", {"mtp.fc.weight": [8, 16], "model.norm.weight": [8]})
+    assert not train.mtp_declared_without_weights(model)
+    assert "--no-mtp" not in json.loads(train.convert_to_gguf(model, tmp_path / "b.gguf", "q8_0", tools).read_text())
+    (model / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    assert not train.mtp_declared_without_weights(model)
+
+
+def test_llama_cpp_pinned_to_a_commit(tmp_path, monkeypatch, settings):
+    """MYLLM_LLAMA_CPP_REF may be a commit (what an Ollama release bundles); each ref gets its own folder."""
+    import subprocess
+
+    if subprocess.run(["git", "--version"], capture_output=True).returncode != 0:
+        pytest.skip("git not installed")
+    repo = tmp_path / "upstream"
+    repo.mkdir()
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    for version in ("old", "new"):
+        (repo / "convert_hf_to_gguf.py").write_text(f"# {version} converter\n")
+        (repo / "gguf-py").mkdir(exist_ok=True)
+        (repo / "gguf-py" / "README").write_text(version)
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", version], check=True)
+    old = subprocess.run([*git, "rev-parse", "--short=9", "HEAD~1"], capture_output=True, text=True).stdout.strip()
+    train = _train_module()
+    monkeypatch.setattr(train, "LLAMA_CPP_REPO", f"file://{repo}")
+    got = train.ensure_llama_cpp(tmp_path / "tools" / "llama.cpp-old", old)
+    assert (got / "convert_hf_to_gguf.py").read_text() == "# old converter\n"
+    latest = train.ensure_llama_cpp(tmp_path / "tools" / "llama.cpp", None)
+    assert (latest / "convert_hf_to_gguf.py").read_text() == "# new converter\n"
+    assert settings.llama_cpp_dir.name == "llama.cpp"
+    settings.llama_cpp_ref = "0b1bad14f"
+    assert settings.llama_cpp_dir.name == "llama.cpp-0b1bad14f"

@@ -1039,7 +1039,7 @@ routes.jobs = async (param) => {
         `${active ? `<button class="btn danger" id="cancel">Cancel</button>` : `<button class="btn" id="retry">Retry</button><button class="btn danger" id="delete">Delete</button>`}
          ${job.model_id ? `<a class="btn" href="#/models/${job.model_id}">Model</a>` : ""}`)}
       ${job.error ? `<div class="card error"><b>Error:</b> ${esc(job.error)}</div>` : ""}
-      ${r.warning ? `<div class="card" style="color:var(--warn)">${esc(r.warning)}</div>` : ""}
+      ${r.warning ? `<div class="card" style="color:var(--warn);white-space:pre-line">${esc(r.warning)}</div>` : ""}
       ${r.version ? `<div class="card">✅ Created <a href="#/models/${job.model_id}"><b>version ${r.version}</b></a> served by <code>${esc(r.backend)}:${esc(r.ref)}</code>.
         ${r.eval_job_id ? ` Evaluation running: <a href="#/evals/${r.eval_job_id}">job #${r.eval_job_id}</a>.` : ""}</div>` : ""}
       <div class="grid cols-4">

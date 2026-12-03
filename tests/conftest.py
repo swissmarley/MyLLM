@@ -21,19 +21,28 @@ class FakeOllama:
         self.blobs: dict[str, bytes] = {}
         self.created: list[dict] = []
         self.chats: list[dict] = []
+        self.version = "0.0.0-test"  # development builds report 0.0.0
+        self.renderers: set[str] | None = None  # set -> chatting with a model of another renderer fails
+        self.load_error: str | None = None  # set -> every chat fails with this error (model cannot be loaded)
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         body = json.loads(request.content) if request.content and request.method in ("POST", "DELETE") and \
             not path.startswith("/api/blobs") else {}
         if path == "/api/version":
-            return httpx.Response(200, json={"version": "0.0.0-test"})
+            return httpx.Response(200, json={"version": self.version})
         if path == "/api/tags":
             return httpx.Response(200, json={"models": list(self.models.values())})
         if path == "/api/chat":
             self.chats.append(body)
             if body["model"] not in self.models:
                 return httpx.Response(404, json={"error": f"model '{body['model']}' not found"})
+            if self.load_error:
+                return httpx.Response(500, json={"error": self.load_error})
+            renderer = self.models[body["model"]].get("renderer")
+            if self.renderers is not None and renderer and renderer not in self.renderers:
+                # like Ollama 0.32.11: any renderer name is accepted on create, the chat then fails
+                return httpx.Response(500, json={"error": f"unknown renderer \"{renderer}\""})
             if body.get("tools") and body["messages"][-1]["role"] != "tool":
                 # a tool-capable model asked about something a tool can answer: call the first tool
                 call = {"function": {"name": body["tools"][0]["function"]["name"], "arguments": {"city": "Paris"}}}
@@ -85,7 +94,8 @@ class FakeOllama:
                 if digest not in self.blobs:
                     return httpx.Response(400, json={"error": f"missing blob {digest}"})
             self.created.append(body)
-            self.models[body["model"]] = {"name": body["model"], "size": 1, "details": {}}
+            self.models[body["model"]] = {"name": body["model"], "size": 1, "details": {},
+                                          "renderer": body.get("renderer")}
             return httpx.Response(200, json={"status": "success"})
         if path == "/api/delete":
             self.models.pop(body["model"], None)

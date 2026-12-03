@@ -570,7 +570,8 @@ async def register_model(
 
     For Ollama the weights go in as GGUF: recent Ollama releases only import raw safetensors through their MLX
     engine, which most Linux servers do not have. Order of attempts: existing GGUF -> convert the HF folder to
-    GGUF -> direct safetensors import -> serve the HF folder with transformers ('hf' backend).
+    GGUF -> direct safetensors import -> serve the HF folder with transformers ('hf' backend). An Ollama import
+    only counts once the model has answered (see _try_model).
     """
     number = number or registry.next_version_number(platform.db, model["id"])
     problems: list[str] = []
@@ -588,19 +589,22 @@ async def register_model(
                 gguf = await convert_to_gguf(platform, model_dir)
             except JobError as exc:
                 problems.append(f"GGUF conversion failed: {exc}")
-        if gguf is not None:
+        for path, what in ((gguf, "GGUF file"), (model_dir, "safetensors folder")):
+            if path is None or backend is not None:
+                continue
             try:
-                await platform.ollama.import_directory(name, gguf, **profile)
-                backend, ref = "ollama", name
+                note = await platform.ollama.import_directory(name, path, **profile)
+            except BackendError as exc:
+                problems.append(f"Ollama rejected the {what}: {exc}")
+                continue
+            problem = await _try_model(platform, name, what)
+            if problem is not None and problem.startswith("Ollama cannot run"):
+                problems.append(problem)
+                continue
+            backend, ref = "ollama", name
+            problems.extend(p for p in (note, problem) if p)
+            if path is gguf:
                 source = {**source, "gguf": str(gguf)}  # lets a restore re-create the Ollama model later
-            except BackendError as exc:
-                problems.append(f"Ollama rejected the GGUF file: {exc}")
-        if backend is None and model_dir is not None:
-            try:
-                await platform.ollama.import_directory(name, model_dir, **profile)
-                backend, ref = "ollama", name
-            except BackendError as exc:
-                problems.append(f"Ollama safetensors import failed: {exc}")
         if backend is None:
             if model_dir is not None and hf_available() and "hf" in platform.backends:
                 backend, ref = "hf", str(model_dir)
@@ -617,7 +621,42 @@ async def register_model(
         platform.db, model["id"], backend=backend, ref=ref, system_prompt=system_prompt or "",
         params=params, notes=notes, source=source, number=number, promote=promote,
     )
-    return version, " ".join(problems) or None
+    return version, "\n".join(problems) or None
+
+
+# Ollama errors that say "not now" (memory, a slow load) rather than "never" (a file or format it cannot use)
+_TRANSIENT_ERRORS = ("memory", "alloc", "timed out", "signal: killed", "no space")
+# ...and those that mean the GGUF file itself is in a layout this Ollama's llama.cpp cannot read
+_FORMAT_ERRORS = ("error loading model", "check_tensor_dims", "unknown model architecture", "wrong number of tensors")
+
+
+async def _try_model(platform: Platform, name: str, what: str) -> str | None:
+    """Run a freshly imported model once, so that a model Ollama cannot use fails the import, not the first chat.
+
+    Returns None if it answered, a warning if it could not run for now (e.g. memory), or a message starting with
+    "Ollama cannot run" if it never will (the model is then removed from Ollama again).
+    """
+    try:
+        await platform.ollama.try_model(name)
+        return None
+    except BackendError as exc:
+        # Ollama often repeats llama.cpp's error on a second line
+        text = "; ".join(dict.fromkeys(line.strip() for line in str(exc).splitlines() if line.strip()))
+    if any(marker in text.lower() for marker in _TRANSIENT_ERRORS):
+        return f"imported into Ollama, but it could not run the model right now: {text}"
+    try:
+        await platform.ollama.delete_model(name)
+    except BackendError:
+        pass
+    version = await platform.ollama.version() or "?"
+    hint = ""
+    if what == "GGUF file" and any(marker in text for marker in _FORMAT_ERRORS):
+        hint = (f" - the GGUF converter (llama.cpp) is newer than the one inside Ollama {version}: update Ollama, or "
+                f"set MYLLM_LLAMA_CPP_REF to the llama.cpp commit it bundles ('llama-server --version' in Ollama's "
+                f"lib folder shows it) and import again")
+    elif "unknown renderer" in text or "unknown parser" in text:
+        hint = f" - Ollama {version} does not know this model family's chat format yet: update Ollama"
+    return f"Ollama cannot run the {what}: {text}{hint}"
 
 
 def safe_extract(archive: Path, dest: Path) -> None:

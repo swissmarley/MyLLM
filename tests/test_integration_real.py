@@ -6,7 +6,8 @@
     pytest -q tests/test_integration_real.py -s
 
 They download models (a few hundred MB), fine-tune on CPU for a minute or two and import the result into Ollama.
-Skipped unless MYLLM_IT_OLLAMA_URL is set.
+Skipped unless MYLLM_IT_OLLAMA_URL is set. For an older Ollama, set MYLLM_IT_LLAMA_CPP_REF to the llama.cpp commit
+it bundles (e.g. 0b1bad14f for Ollama 0.32.11) so that the GGUF files are made in a format it can read.
 """
 
 from __future__ import annotations
@@ -54,7 +55,8 @@ def wait_for_job(client, job_id, timeout=1800):
 @pytest.fixture(scope="module")
 def client(tmp_path_factory):
     settings = Settings(data_dir=tmp_path_factory.mktemp("it") / "data", admin_token="it-admin",
-                        ollama_url=OLLAMA_URL, request_timeout=900)
+                        ollama_url=OLLAMA_URL, request_timeout=900,
+                        llama_cpp_ref=os.environ.get("MYLLM_IT_LLAMA_CPP_REF", ""))
     app = create_app(settings)
     with TestClient(app) as c:
         c.headers.update({"Authorization": "Bearer it-admin"})
@@ -289,7 +291,18 @@ def test_new_architecture_pipeline(client, tmp_path, repo, renderer):
     assert config["architectures"] == json.loads((named / "config.json").read_text())["architectures"]
     assert "vision_config" in config
     info = httpx.post(f"{OLLAMA_URL}/api/show", json={"model": job["result"]["ref"]}, timeout=60).json()
-    assert (info.get("renderer") or "").startswith(renderer), info.get("renderer")
+    # an Ollama older than the qwen3.8 format (0.32.12) gets the qwen3.5 one, with a warning on the job
+    from myllm.backends.ollama import RENDERER_FALLBACK, RENDERER_MIN_VERSION, parse_version
+
+    version = parse_version(httpx.get(f"{OLLAMA_URL}/api/version", timeout=10).json().get("version"))
+    expected = renderer
+    if renderer in RENDERER_FALLBACK and version and version < RENDERER_MIN_VERSION[renderer]:
+        expected = RENDERER_FALLBACK[renderer]
+        assert f"predates the '{renderer}' chat format" in job["result"].get("warning", ""), job["result"]
+    # Ollama 0.40 reports it as a field, 0.32 only in the Modelfile ("RENDERER qwen3.5")
+    shown = info.get("renderer") or next((line.split()[1] for line in info.get("modelfile", "").splitlines()
+                                          if line.startswith("RENDERER ")), "")
+    assert shown.startswith(expected), (shown, info.get("modelfile"))
     r = client.post("/v1/chat/completions", json={"model": model["name"], "max_tokens": 5, "think": False,
                                                   "messages": [{"role": "user", "content": "hi"}]})
     assert r.status_code == 200, r.text
