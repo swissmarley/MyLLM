@@ -27,7 +27,7 @@ class Settings:
     data_dir: Path
     ollama_url: str = "http://localhost:11434"
     admin_token: str = ""
-    host: str = "0.0.0.0"
+    host: str = "127.0.0.1"  # this machine only; the Docker image sets MYLLM_HOST=0.0.0.0 inside the container
     port: int = 8000
     request_timeout: float = 600.0
     ollama_keep_alive: str = "30m"
@@ -43,6 +43,7 @@ class Settings:
     llama_cpp_ref: str = ""
     image_urls: str = "public"  # "public": download http(s) image URLs from public hosts; "off": data: URLs only
     max_image_mb: int = 20
+    free_gpu_for_training: bool = True  # unload Ollama's models from the GPU before a training job that uses it
 
     # -- derived paths -------------------------------------------------
     @property
@@ -89,7 +90,7 @@ class Settings:
             data_dir=data_dir,
             ollama_url=_env("OLLAMA_URL", "http://localhost:11434").rstrip("/"),
             admin_token=_env("ADMIN_TOKEN", "") or "",
-            host=_env("HOST", "0.0.0.0"),
+            host=_env("HOST", "127.0.0.1"),
             port=int(_env("PORT", "8000")),
             request_timeout=float(_env("REQUEST_TIMEOUT", "600")),
             ollama_keep_alive=_env("OLLAMA_KEEP_ALIVE", "30m"),
@@ -105,6 +106,7 @@ class Settings:
             llama_cpp_ref=_env("LLAMA_CPP_REF", "") or "",
             image_urls=(_env("IMAGE_URLS", "public") or "public").lower(),
             max_image_mb=int(_env("MAX_IMAGE_MB", "20")),
+            free_gpu_for_training=_env_bool("FREE_GPU_FOR_TRAINING", True),
         )
         return settings
 

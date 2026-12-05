@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  macOS LaunchAgent: starts MyLLM when you log in and restarts it if it stops.
+  scripts/install.sh with the autostart option fills in the @...@ placeholders and loads it from
+  ~/Library/LaunchAgents/com.myllm.server.plist; the remove-autostart option removes it.
+  (No double hyphens in this comment: XML does not allow them.)
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.myllm.server</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>@ROOT@/.venv/bin/myllm</string>
+    <string>serve</string>
+    <string>--log-file</string>
+    <string>@LOGS@/myllm.log</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>@ROOT@</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>PYTHONUTF8</key>
+    <string>1</string>
+@ENV@  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>StandardOutPath</key>
+  <string>@LOGS@/launchd.log</string>
+  <key>StandardErrorPath</key>
+  <string>@LOGS@/launchd.log</string>
+</dict>
+</plist>

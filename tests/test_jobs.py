@@ -1,6 +1,7 @@
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -294,14 +295,57 @@ def test_remote_bundle_roundtrip(client, fake_ollama, tiny_model, tmp_path):
 def test_trainer_watchdog_exits_when_parent_is_gone(tmp_path):
     """The trainer stops by itself when the server that launched it disappears (no orphan on the GPU)."""
     script = Path(__file__).resolve().parent.parent / "myllm" / "training" / "train.py"
-    code = ("import sys, time; sys.path.insert(0, %r); import train; train.start_parent_watchdog(); time.sleep(30)"
-            % str(script.parent))
-    started = time.time()
-    # MYLLM_PARENT_PID points at a process that is not our parent -> the watchdog fires within ~2 s
-    proc = subprocess.run([sys.executable, "-c", code], env={"MYLLM_PARENT_PID": "1", "PATH": "/usr/bin:/bin"},
-                          capture_output=True, text=True, timeout=25)
-    assert proc.returncode == 3 and time.time() - started < 10
-    assert "server went away" in proc.stderr
+    trainer = ("import sys, time; sys.path.insert(0, %r); import train; train.start_parent_watchdog(); "
+               "time.sleep(60)" % str(script.parent))
+    log = tmp_path / "trainer.err"
+    # a stand-in for the server: starts the "trainer" with its own process id, then exits at once
+    server = ("import os, subprocess, sys; "
+              "subprocess.Popen([sys.executable, '-c', %r], stderr=open(%r, 'w'), "
+              "env={**os.environ, 'MYLLM_PARENT_PID': str(os.getpid())})" % (trainer, str(log)))
+    subprocess.run([sys.executable, "-c", server], timeout=30, check=True)
+    deadline = time.time() + 20
+    while time.time() < deadline and "server went away" not in (log.read_text() if log.exists() else ""):
+        time.sleep(0.2)
+    assert "server went away" in log.read_text()
+
+
+def test_trainer_watchdog_off_without_a_parent_id(tmp_path):
+    script = Path(__file__).resolve().parent.parent / "myllm" / "training" / "train.py"
+    code = ("import sys, time; sys.path.insert(0, %r); import train; train.start_parent_watchdog(); "
+            "time.sleep(3); print('still running')" % str(script.parent))
+    env = {k: v for k, v in os.environ.items() if k != "MYLLM_PARENT_PID"}
+    proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0 and "still running" in proc.stdout
+
+
+def test_training_on_a_gpu_first_unloads_ollama_models(client, settings, fake_ollama, monkeypatch):
+    """A model that Ollama keeps on a small GPU (8 GB) would leave the training without memory."""
+    import asyncio
+
+    from myllm.services import system
+
+    runner = client.app.state.runner
+    fake_ollama.loaded = {"big:latest": 5_000_000_000, "on-cpu:latest": 0}
+    env = {"cuda": False, "mps": False}
+
+    async def training_environment(python, refresh=False):
+        return env
+
+    monkeypatch.setattr(system, "training_environment", training_environment)
+    assert asyncio.run(runner._free_gpu_for_training()) == []  # training on the CPU: chats keep their models
+    env["cuda"] = True
+    assert asyncio.run(runner._free_gpu_for_training()) == ["big:latest"]
+    assert fake_ollama.loaded == {"on-cpu:latest": 0}
+    fake_ollama.loaded["big:latest"] = 1
+    settings.free_gpu_for_training = False  # e.g. Ollama runs on another machine
+    assert asyncio.run(runner._free_gpu_for_training()) == []
+
+
+def test_model_names_that_windows_cannot_store_are_refused(client):
+    for name in ("con", "nul", "com1", "lpt9.v2", "aux.backup", "bot."):
+        r = client.post("/api/models", json={"name": name})
+        assert r.status_code == 400 and "Windows" in r.text, (name, r.text)
+    assert client.post("/api/models", json={"name": "console"}).status_code == 201
 
 
 @pytest.mark.slow

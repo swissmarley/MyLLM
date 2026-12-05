@@ -18,6 +18,7 @@ from ..backends.base import PARAM_KEYS, BackendError
 from ..db import Database, now
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
+WINDOWS_RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
 RAW_BACKENDS = ("ollama", "hf", "echo")
 
 
@@ -62,6 +63,9 @@ def create_model(db: Database, name: str, description: str = "", capture: bool =
     name = name.strip().lower()
     if not NAME_RE.match(name):
         raise Invalid("Model name must be lowercase letters, digits, '.', '_' or '-' (max 63 chars)")
+    if name.split(".")[0] in WINDOWS_RESERVED or name.endswith("."):
+        # model files live in a folder of this name: keep data folders and backups usable on every OS
+        raise Invalid(f"'{name}' cannot be a folder name on Windows: choose another model name")
     if db.one("SELECT id FROM models WHERE name = ?", [name]):
         raise Invalid(f"Model '{name}' already exists")
     ts = now()
