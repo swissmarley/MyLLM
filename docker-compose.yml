@@ -1,0 +1,42 @@
+# MyLLM + Ollama, restarting automatically (after crashes and reboots).
+#   docker compose up -d --build
+#   docker compose exec myllm myllm token      # admin token for the dashboard
+# With an NVIDIA GPU (inference + training):
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
+services:
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    environment:
+      OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-30m}
+      OLLAMA_NUM_PARALLEL: ${OLLAMA_NUM_PARALLEL:-2}
+    volumes:
+      - ollama:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+
+  myllm:
+    build: .
+    image: myllm:latest
+    restart: unless-stopped
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      MYLLM_OLLAMA_URL: http://ollama:11434
+      MYLLM_ADMIN_TOKEN: ${MYLLM_ADMIN_TOKEN:-}
+      MYLLM_OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-30m}
+      HF_TOKEN: ${HF_TOKEN:-}
+    ports:
+      # Localhost only by default. Set MYLLM_BIND=0.0.0.0 in .env to expose it on your network.
+      - "${MYLLM_BIND:-127.0.0.1}:${MYLLM_PORT:-8000}:8000"
+    volumes:
+      - myllm-data:/data
+
+volumes:
+  ollama:
+  myllm-data:

@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MyLLM</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%235b5bd6'/><text x='16' y='22' font-size='16' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='700'>M</text></svg>">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div id="login" class="login hidden">
+    <form id="login-form" class="card login-card">
+      <div class="brand big"><span class="logo">M</span> MyLLM</div>
+      <p class="muted">Enter the admin token. Find it with <code>myllm token</code> or in <code>data/admin_token</code>.</p>
+      <input id="login-token" type="password" placeholder="myllm-admin-…" autocomplete="current-password" required>
+      <button class="btn primary" type="submit">Sign in</button>
+      <p id="login-error" class="error"></p>
+    </form>
+  </div>
+
+  <div id="shell" class="shell hidden">
+    <aside class="sidebar">
+      <div class="brand"><span class="logo">M</span> MyLLM</div>
+      <nav id="nav">
+        <a href="#/overview" data-route="overview">Overview</a>
+        <a href="#/playground" data-route="playground">Playground</a>
+        <div class="nav-label">Build</div>
+        <a href="#/models" data-route="models">Models</a>
+        <a href="#/base-models" data-route="base-models">Base models</a>
+        <a href="#/datasets" data-route="datasets">Datasets</a>
+        <div class="nav-label">Improve</div>
+        <a href="#/training" data-route="training">Training</a>
+        <a href="#/evals" data-route="evals">Evaluations</a>
+        <a href="#/feedback" data-route="feedback">Feedback</a>
+        <div class="nav-label">Serve</div>
+        <a href="#/keys" data-route="keys">API keys</a>
+        <a href="#/usage" data-route="usage">Usage</a>
+      </nav>
+      <div class="sidebar-foot">
+        <button id="theme-toggle" class="btn ghost small" type="button">Theme</button>
+        <button id="logout" class="btn ghost small" type="button">Sign out</button>
+      </div>
+    </aside>
+    <main id="view" class="view"></main>
+  </div>
+  <div id="toast" class="toast hidden"></div>
+  <script src="app.js"></script>
+</body>
+</html>
