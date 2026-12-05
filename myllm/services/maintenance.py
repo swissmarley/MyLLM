@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from pathlib import Path
+import re
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from ..backends.base import BackendError
@@ -22,18 +23,24 @@ DATA_SUBDIRS = ("datasets", "jobs", "models", "uploads", "tools")
 
 
 def relocate(path: str | None, data_dir: Path) -> Path | None:
-    """Map a path under some old data folder onto the current one (by its datasets/jobs/models/... suffix)."""
+    """Map a path under some old data folder onto the current one (by its datasets/jobs/models/... suffix).
+    The old path may come from another OS (a Windows backup restored on Linux or the other way round)."""
     if not path:
         return None
     p = Path(path)
     if p.exists():
         return p
-    parts = p.parts
+    parts = [part for part in re.split(r"[\\/]+", path) if part]
     for i in range(len(parts) - 1, -1, -1):
         if parts[i] in DATA_SUBDIRS:
             candidate = data_dir.joinpath(*parts[i:])
             return candidate if candidate.exists() else None
     return None
+
+
+def is_local_path(ref: str) -> bool:
+    """An absolute path on any OS (/srv/..., C:\\..., \\\\server\\share), not a Hugging Face id like org/name."""
+    return PurePosixPath(ref).is_absolute() or PureWindowsPath(ref).is_absolute()
 
 
 def repair_paths(platform: Platform) -> int:
@@ -46,7 +53,7 @@ def repair_paths(platform: Platform) -> int:
                 db.update("datasets", row["id"], {"path": str(new)})
                 fixed += 1
     for row in db.all("SELECT id, ref FROM versions WHERE backend = 'hf'"):
-        if row["ref"].startswith("/") and not Path(row["ref"]).exists():
+        if is_local_path(row["ref"]) and not Path(row["ref"]).exists():
             new = relocate(row["ref"], data_dir)
             if new is not None:
                 db.update("versions", row["id"], {"ref": str(new)})

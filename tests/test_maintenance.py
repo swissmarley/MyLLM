@@ -24,6 +24,15 @@ def test_relocate(tmp_path):
     assert maintenance.relocate("/old/place/data/jobs/9/output", data) is None
     assert maintenance.relocate("/nowhere/at/all", data) is None
     assert maintenance.relocate(None, data) is None
+    # a backup made on another OS
+    assert maintenance.relocate(r"C:\Users\me\MyLLM\data\jobs\3\output", data) == data / "jobs" / "3" / "output"
+
+
+def test_local_paths_and_hub_ids():
+    for path in ("/srv/myllm/data/jobs/1/output/merged", r"C:\MyLLM\data\jobs\1", "D:/models/x", r"\\nas\share\m"):
+        assert maintenance.is_local_path(path), path
+    for hub_id in ("Qwen/Qwen2.5-0.5B-Instruct", "gpt2", "./relative/folder"):
+        assert not maintenance.is_local_path(hub_id), hub_id
 
 
 def _populate(client, data_dir: Path):
