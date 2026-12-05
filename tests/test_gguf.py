@@ -334,3 +334,43 @@ def test_llama_cpp_pinned_to_a_commit(tmp_path, monkeypatch, settings):
     assert settings.llama_cpp_dir.name == "llama.cpp"
     settings.llama_cpp_ref = "0b1bad14f"
     assert settings.llama_cpp_dir.name == "llama.cpp-0b1bad14f"
+
+
+def test_memory_limit_of_a_container_is_respected(tmp_path):
+    """In a container /proc/meminfo shows the host: the cgroup limit (minus what is used, page cache aside) counts."""
+    from myllm.training import train
+
+    v2 = tmp_path / "v2"
+    v2.mkdir()
+    (v2 / "memory.max").write_text("34359738368\n")  # 32 GB
+    (v2 / "memory.current").write_text(str(20 * 1024**3) + "\n")  # 20 GB used, 6 GB of it a model in the page cache
+    (v2 / "memory.stat").write_text(f"anon 1000\nfile 999\ninactive_file {6 * 1024**3}\nactive_file 5\n")
+    assert train.cgroup_memory_available(str(v2)) == 18 * 1024**3
+
+    (v2 / "memory.max").write_text("max\n")
+    assert train.cgroup_memory_available(str(v2)) is None  # no limit: /proc/meminfo is right
+
+    v1 = tmp_path / "v1" / "memory"
+    v1.mkdir(parents=True)
+    (v1 / "memory.limit_in_bytes").write_text(str(16 * 1024**3))
+    (v1 / "memory.usage_in_bytes").write_text(str(4 * 1024**3))
+    (v1 / "memory.stat").write_text(f"cache 7\ntotal_inactive_file {1024**3}\n")
+    assert train.cgroup_memory_available(str(tmp_path / "v1")) == 13 * 1024**3
+    (v1 / "memory.limit_in_bytes").write_text(str(9223372036854771712))  # v1 "unlimited"
+    assert train.cgroup_memory_available(str(tmp_path / "v1")) is None
+    assert train.cgroup_memory_available(str(tmp_path / "nothing")) is None
+
+
+def test_merge_runs_on_the_gpu_only_when_the_model_fits(monkeypatch):
+    from types import SimpleNamespace
+
+    from myllm.training import train
+
+    def fake_torch(available, free):
+        return SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: available,
+                                                    mem_get_info=lambda: (free, 48 * 1024**3)))
+
+    monkeypatch.setattr(train, "checkpoint_bytes", lambda base: 16 * 1024**3)
+    assert train.merge_device_map("m", fake_torch(True, 46 * 1024**3)) == {"device_map": {"": 0}}
+    assert train.merge_device_map("m", fake_torch(True, 18 * 1024**3)) == {}  # too tight: merge on the CPU
+    assert train.merge_device_map("m", fake_torch(False, 0)) == {}

@@ -73,6 +73,23 @@ def test_eval_job_compares_versions(client):
     assert job["status"] == "succeeded" and job["result"]["items"] == 1
 
 
+def test_eval_caps_answers_unless_the_version_has_its_own_limit(client):
+    """A fresh fine-tune that never stops talking must not keep the GPU busy for minutes per question."""
+    model = make_model(client, "talker", ref="demo")
+    r = client.post(f"/api/models/{model['id']}/versions",
+                    json={"backend": "echo", "ref": "short", "params": {"max_tokens": 3}})
+    assert r.status_code == 201, r.text
+    words = " ".join(f"w{i}" for i in range(700))
+    ds_id = upload(client, "long", "eval", jsonl({"prompt": words, "checks": {"contains": ["w1"]}}))
+    r = client.post("/api/jobs/eval", json={"dataset_id": ds_id, "models": ["talker@1", "talker@2"]})
+    job = wait_for_job(client, r.json()["id"])
+    assert job["status"] == "succeeded", job
+    capped = client.get(f"/api/jobs/{job['id']}/results?model=talker@1").json()[0]["output"]
+    own = client.get(f"/api/jobs/{job['id']}/results?model=talker@2").json()[0]["output"]
+    assert len(capped.split()) == 512  # the evaluation's cap
+    assert len(own.split()) == 3  # the version's own limit wins
+
+
 def test_eval_validation(client):
     make_model(client, "bot")
     train_id = upload(client, "t", "train", jsonl({"prompt": "a", "completion": "b"}))

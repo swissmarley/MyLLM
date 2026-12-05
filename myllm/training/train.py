@@ -241,18 +241,54 @@ def checkpoint_bytes(base_model: str) -> int | None:
 
 
 def available_memory_bytes() -> int | None:
+    free = None
     try:
         import psutil
 
-        return int(psutil.virtual_memory().available)
+        free = int(psutil.virtual_memory().available)
     except Exception:  # noqa: BLE001
         try:
             with open("/proc/meminfo") as fh:
                 for line in fh:
                     if line.startswith("MemAvailable:"):
-                        return int(line.split()[1]) * 1024
+                        free = int(line.split()[1]) * 1024
         except OSError:
             pass
+    limited = cgroup_memory_available()
+    if limited is not None:
+        free = limited if free is None else min(free, limited)
+    return free
+
+
+def cgroup_memory_available(root: str = "/sys/fs/cgroup") -> int | None:
+    """Memory left under this container's limit (Docker, Kubernetes, rented GPU boxes), None without a limit.
+
+    Inside a container /proc/meminfo shows the whole host, often far more than the container may use. Reclaimable
+    page cache (inactive files, e.g. a model that was just read) does not count as used, as in ``docker stats``.
+    """
+    base = Path(root)
+    for limit_name, usage_name, stat_name, cache_key in (
+            ("memory.max", "memory.current", "memory.stat", "inactive_file"),  # cgroup v2
+            ("memory/memory.limit_in_bytes", "memory/memory.usage_in_bytes", "memory/memory.stat",
+             "total_inactive_file")):  # cgroup v1
+        try:
+            raw = (base / limit_name).read_text().strip()
+            if raw == "max":
+                return None
+            limit = int(raw)
+            if limit >= 1 << 60:  # v1 writes a huge number for "no limit"
+                return None
+            used = int((base / usage_name).read_text().strip())
+        except (OSError, ValueError):
+            continue
+        try:
+            for line in (base / stat_name).read_text().splitlines():
+                key, _, value = line.partition(" ")
+                if key == cache_key:
+                    used -= int(value)
+        except (OSError, ValueError):
+            pass
+        return max(limit - used, 0)
     return None
 
 
@@ -301,6 +337,25 @@ def sample_answers(model, tokenizer, prompts, device, torch, max_new_tokens: int
     model.config.use_cache = was_cached
     model.train()
     return results
+
+
+# Saved models are split into files of at most this size: writing a shard holds a copy of it in RAM, so one 16 GB
+# file (transformers' default allows 50 GB) could need more memory than a rented GPU box or small server has.
+SHARD_SIZE = "4GB"
+
+
+def merge_device_map(base_model: str, torch) -> dict:
+    """Merge on the GPU when the base model fits in its free memory: faster, and no full copy of the model in RAM."""
+    try:
+        if not torch.cuda.is_available():
+            return {}
+        size = checkpoint_bytes(base_model)
+        free, _total = torch.cuda.mem_get_info()
+    except Exception:  # noqa: BLE001 - fall back to merging on the CPU
+        return {}
+    if size and size * 1.2 < free:
+        return {"device_map": {"": 0}}
+    return {}
 
 
 def evaluate(model, examples, cfg, pad_id, device, dtype, torch):
@@ -381,10 +436,13 @@ def train(cfg: dict) -> dict:
         model_kwargs["device_map"] = {"": 0}
     else:
         model_kwargs.update(dtype_kwarg(dtype if method != "full" or device.type == "cuda" else torch.float32))
+        if device.type == "cuda":
+            # straight onto the GPU: no full copy in RAM first (rented GPU boxes often have less RAM than VRAM)
+            model_kwargs["device_map"] = {"": 0}
     model_cls, base_config = model_class(cfg["base_model"])
     log(f"Model class: {model_cls.__name__}")
     model = model_cls.from_pretrained(cfg["base_model"], **model_kwargs)
-    if method != "qlora":
+    if "device_map" not in model_kwargs:
         model.to(device)
     model.config.use_cache = False
 
@@ -393,7 +451,9 @@ def train(cfg: dict) -> dict:
 
         model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=cfg["gradient_checkpointing"])
     elif cfg["gradient_checkpointing"] and device.type == "cuda":
-        model.gradient_checkpointing_enable()
+        # renamed in transformers 5 (the old name warns and goes away in v6)
+        enable = getattr(model, "activation_checkpointing_enable", None) or model.gradient_checkpointing_enable
+        enable()
         if method == "lora":
             model.enable_input_require_grads()
 
@@ -494,7 +554,7 @@ def train(cfg: dict) -> dict:
     adapter_dir = output_dir / "adapter"
     if method == "full":
         model.config.use_cache = True
-        model.save_pretrained(merged_dir, safe_serialization=True)
+        model.save_pretrained(merged_dir, safe_serialization=True, max_shard_size=SHARD_SIZE)
         tokenizer.save_pretrained(merged_dir)
     else:
         model.save_pretrained(adapter_dir)
@@ -513,13 +573,16 @@ def train(cfg: dict) -> dict:
             # merge in the checkpoint's own precision (bf16 for most modern models: fp16 can overflow, e.g. Gemma)
             fallback = torch.float16 if device.type == "cuda" else torch.float32
             save_dtype = checkpoint_dtype(base_config, torch, fallback)
-            base = model_cls.from_pretrained(cfg["base_model"], **dtype_kwarg(save_dtype))
+            base = model_cls.from_pretrained(cfg["base_model"], **dtype_kwarg(save_dtype),
+                                             **merge_device_map(cfg["base_model"], torch))
             merged = PeftModel.from_pretrained(base, str(adapter_dir)).merge_and_unload()
             merged.config.use_cache = True
-            merged.save_pretrained(merged_dir, safe_serialization=True)
+            merged.save_pretrained(merged_dir, safe_serialization=True, max_shard_size=SHARD_SIZE)
             tokenizer.save_pretrained(merged_dir)
             del merged, base  # the GGUF converter runs next and needs the memory
             gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
     if merged_dir.exists():
         copy_processor_files(cfg["base_model"], merged_dir)
     (output_dir / "metrics.json").write_text(json.dumps({"metrics": metrics, "history": history}, indent=2))

@@ -36,6 +36,7 @@ TRAIN_KEYS = (
     "gradient_checkpointing", "train_on_prompt", "precision", "logging_steps", "max_grad_norm", "sample_prompts",
 )
 MAX_HISTORY = 400
+EVAL_MAX_TOKENS = 512  # answer length cap of the evaluation that follows a training job
 SHUTDOWN_MESSAGE = "Interrupted because the server was stopped - use Retry"
 
 
@@ -395,9 +396,11 @@ class JobRunner:
             if prod["id"] != version["id"]:
                 baseline = prod
                 specs.append(f"{model['name']}@{prod['number']}")
+        # a cap on the answer length: a fresh fine-tune that never stops talking would otherwise keep the GPU busy
+        # for minutes per question (an evaluation needs short answers anyway)
         eval_cfg: dict[str, Any] = {"dataset_id": cfg["eval_dataset_id"], "models": specs,
                                     "judge_model": cfg.get("judge_model") or None,
-                                    "params": {"temperature": 0}}
+                                    "params": {"temperature": 0, "max_tokens": EVAL_MAX_TOKENS}}
         if cfg.get("auto_promote"):
             eval_cfg["promote"] = {"model_id": model["id"], "candidate_version_id": version["id"],
                                    "candidate": specs[0], "baseline": specs[1] if baseline else None}
@@ -416,6 +419,10 @@ class JobRunner:
         for spec in specs + ([cfg["judge_model"]] if cfg.get("judge_model") else []):
             registry.resolve(self.db, spec)  # validate before spending time
         params = cfg.get("params") or {"temperature": 0}
+        # the evaluation's answer-length cap applies only where a version sets none of its own
+        spec_params = {spec: {k: v for k, v in params.items()
+                              if not (k == "max_tokens" and registry.resolve(self.db, spec).params.get("max_tokens"))}
+                       for spec in specs}
         job_dir = self.job_dir(job["id"])
         job_dir.mkdir(parents=True, exist_ok=True)
         total = len(rows) * len(specs)
@@ -429,7 +436,7 @@ class JobRunner:
                 item: dict[str, Any] = {"model": spec, "index": index}
                 started = time.perf_counter()
                 try:
-                    result = await chat_once(self.platform, spec, row["messages"], params)
+                    result = await chat_once(self.platform, spec, row["messages"], spec_params[spec])
                     item["output"] = result.content
                     item["latency_ms"] = int((time.perf_counter() - started) * 1000)
                     item["completion_tokens"] = result.completion_tokens

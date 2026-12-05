@@ -177,11 +177,13 @@ job page says which path was taken and why. You can also convert any model folde
 
 * **Memory for the GGUF export**: llama.cpp's converter expands the largest tensor to float32, so it needs far
   more RAM than the model's size suggests – Gemma 4 E2B (10 GB on disk) needs ~16 GB. MyLLM estimates this from
-  the file headers and refuses up front instead of letting the kernel kill a process; the model is then served
+  the file headers, compares it with the free memory (and a container's memory limit) and refuses up front instead of letting the kernel kill a process; the model is then served
   with transformers. Convert on a bigger machine (a remote training bundle does it on the GPU box) or set
   `MYLLM_GGUF_IGNORE_MEMORY=1` to try anyway.
 * **Precision**: *auto* uses bf16/fp16 on GPUs and fp32 on CPU, unless fp32 would not fit in RAM – then bf16
   (that is how Gemma 4 E2B fine-tunes on a 15 GB CPU-only machine). It can be forced in the training form.
+* **On a GPU** the base model is loaded straight into GPU memory, and the adapter is merged there when the model
+  fits – rented GPU boxes often have less RAM than GPU memory. Merged models are saved in 4 GB shards.
 * **Test prompts**: up to 8 prompts answered by the trained model at the end of the job, shown on the job page –
   a quick look at what it learned before you evaluate or promote it.
 * **Mix your data**: a dataset that only teaches one thing (say, the assistant's name) makes small models answer
@@ -230,8 +232,15 @@ Verified with real Ollama 0.40.19: `gemma4:e2b` chat/streaming/reasoning/tool ca
 for both architectures (real configs and tokenizers, tiny random weights) the whole path LoRA → merge → GGUF →
 Ollama import with the right renderer → chat (`tests/test_integration_real.py`); the same with Ollama 0.32.11 as
 described above. A real Gemma 4 E2B LoRA fine-tune ran on CPU (bf16) and was served with transformers (its GGUF
-export needs ~16 GB of RAM). A fine-tune of the real Qwen3.8-27B or Gemma 4 E4B weights on a GPU has not been
-run yet.
+export needs ~16 GB of RAM).
+
+**Verified on a GPU** (a rented NVIDIA L40S, 48 GB, December 2026): a LoRA fine-tune of the real Gemma 4 E4B
+weights through MyLLM's API – 84 mixed examples (a new name for the assistant plus ordinary questions, in English
+and Italian), 3 epochs (63 steps) in 47 s, merge on the GPU, q8_0 GGUF (7.4 GB) in under a minute, import into
+Ollama 0.40.21 with the `gemma4` renderer, evaluation and auto-promotion. The served model answered all 8 test
+questions it had never seen correctly (its new name, asked in new ways in English and Italian, and general
+knowledge: Tokyo, 144, Jupiter, Manzoni); streaming and tool calling worked, at ~108 tokens/s. The whole job took
+5½ minutes and the box was billed for about 6. A fine-tune of Qwen3.8-27B has not been run yet.
 
 ---
 
@@ -256,7 +265,8 @@ CSV needs `prompt,completion` (or `instruction,output`) columns. Invalid rows ar
 ```
 
 The score of an answer is the LLM judge's grade if a judge model is selected, otherwise token-F1 against the
-reference, averaged with the rule checks.
+reference, averaged with the rule checks. Answers are generated at temperature 0 and capped at 512 tokens, so a
+model that rambles cannot hold up the job; a version with its own `max_tokens` keeps it.
 
 **Choosing a judge**: use a model at least as strong as the ones it grades, ideally a bigger one. Measured on a
 small general-knowledge set with a reference answer per question: `qwen2.5:0.5b` gave 10/10 to plainly wrong

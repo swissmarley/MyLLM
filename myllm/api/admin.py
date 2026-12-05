@@ -112,7 +112,7 @@ class EvalIn(BaseModel):
     models: list[str] = Field(min_length=1)
     judge_model: str | None = None
     max_items: int | None = None
-    params: dict[str, Any] = Field(default_factory=lambda: {"temperature": 0})
+    params: dict[str, Any] = Field(default_factory=lambda: {"temperature": 0, "max_tokens": 512})
 
 
 class KeyIn(BaseModel):
