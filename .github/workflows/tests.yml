@@ -90,16 +90,19 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Install with training support and the CUDA build of PyTorch (what a PC with an NVIDIA GPU gets)
-        run: powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Train -TorchIndex cu128
-      - name: bitsandbytes (QLoRA) installs and imports on Windows
+      - name: Pretend to have an NVIDIA GPU (the runner has none), so the installer takes the path a gaming PC takes
         run: |
-          .venv\Scripts\python.exe -m pip install "bitsandbytes>=0.43"
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          .venv\Scripts\python.exe -c "import bitsandbytes; print('bitsandbytes', bitsandbytes.__version__)"
+          New-Item -ItemType Directory -Force fake-gpu | Out-Null
+          Set-Content fake-gpu\nvidia-smi.cmd "@echo off`r`necho NVIDIA-SMI 580.88   Driver Version: 580.88   CUDA Version: 13.0"
+          "$PWD\fake-gpu" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+      - name: Install with training support (CUDA build of PyTorch picked from the driver version, QLoRA)
+        run: powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Train
+      - name: bitsandbytes (QLoRA) imports on Windows
+        run: |
+          .venv\Scripts\python.exe -c "import bitsandbytes, torch; print('bitsandbytes', bitsandbytes.__version__, 'torch', torch.__version__)"
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Auto-start (scheduled task at logon)
-        run: powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Train -TorchIndex cu128 -Autostart
+        run: powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Train -Autostart
       - name: Smoke test
         run: |
           .venv\Scripts\python.exe .github\scripts\smoke_test.py --expect-training
@@ -112,7 +115,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Update in place restarts the scheduled task
         run: |
-          powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Train -TorchIndex cu128
+          powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Train
           if ($LASTEXITCODE -ne 0) { exit 1 }
           .venv\Scripts\python.exe .github\scripts\smoke_test.py --expect-training
           if ($LASTEXITCODE -ne 0) { exit 1 }

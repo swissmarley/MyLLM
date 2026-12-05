@@ -7,9 +7,10 @@ Run from the repository folder in PowerShell:
   powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Train -Autostart  # + start MyLLM when you log in
   powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -RemoveAutostart
 
--Train installs PyTorch with CUDA when an NVIDIA GPU is present (nvidia-smi), plus bitsandbytes for QLoRA.
+-Train installs PyTorch with CUDA when an NVIDIA GPU is present (nvidia-smi), plus bitsandbytes for QLoRA:
+the newest CUDA build of PyTorch that the NVIDIA driver supports.
 -Python picks the interpreter (e.g. -Python "C:\Python312\python.exe"); by default the py launcher's 3.12/3.13/3.11/3.10.
--TorchIndex overrides the PyTorch wheel index: "cu128", "cu126", ... or "cpu".
+-TorchIndex overrides the PyTorch wheel index: "cu130", "cu128", ... or "cpu".
 Running it again updates the installation (a running MyLLM is stopped first, so its files can be replaced).
 #>
 param(
@@ -57,6 +58,24 @@ function Find-Python {
         }
     }
     return $null
+}
+
+function Get-CudaIndexes {
+    # PyTorch's CUDA builds, newest first, that the NVIDIA driver supports ("CUDA Version" in nvidia-smi's header):
+    # newer PyTorch releases are only built for recent CUDA versions
+    $builds = @("cu132", "cu130", "cu128", "cu126")
+    $ErrorActionPreference = "Continue"
+    $header = (& nvidia-smi 2>$null) -join "`n"
+    if ($header -notmatch "CUDA Version:\s*(\d+)\.(\d+)") { return $builds }
+    $driver = [int]$Matches[1] * 10 + [int]$Matches[2]
+    Write-Host "NVIDIA driver supports CUDA $($Matches[1]).$($Matches[2])"
+    $supported = @($builds | Where-Object { [int]$_.Substring(2) -le $driver })
+    if ($supported.Count -eq 0) {
+        Write-Host "WARNING: this NVIDIA driver is older than every CUDA build of PyTorch: update it (GeForce Experience,"
+        Write-Host "         NVIDIA App or https://www.nvidia.com/drivers), then run this again."
+        return @("cu126")
+    }
+    return $supported
 }
 
 function Stop-MyLLM {
@@ -140,10 +159,12 @@ Invoke-Checked $VenvPython @("-m", "pip", "install", "-q", "--upgrade", "pip")
 
 if ($Train) {
     $hasNvidia = [bool](Get-Command nvidia-smi -ErrorAction SilentlyContinue)
-    if ($TorchIndex -eq "auto") {
-        $indexes = if ($hasNvidia) { @("cu128", "cu126") } else { @("cpu") }
-    } else {
+    if ($TorchIndex -ne "auto") {
         $indexes = @($TorchIndex)
+    } elseif (-not $hasNvidia) {
+        $indexes = @("cpu")
+    } else {
+        $indexes = Get-CudaIndexes
     }
     $torchReady = $false
     foreach ($index in $indexes) {

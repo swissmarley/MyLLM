@@ -107,8 +107,9 @@ trainer both use it directly.
    Ollama starts by itself when you log in.
 2. Clone this repository and run, in PowerShell:
    `powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Train -Autostart`
-   * `-Train` installs PyTorch with CUDA when `nvidia-smi` finds an NVIDIA GPU (the CUDA 12.8 build, else 12.6;
-     `-TorchIndex cu126` picks one), plus bitsandbytes for QLoRA. Keep the NVIDIA driver up to date.
+   * `-Train` installs PyTorch with CUDA when `nvidia-smi` finds an NVIDIA GPU – the newest CUDA build your
+     driver supports (`-TorchIndex cu128` picks one) – plus bitsandbytes for QLoRA. Update the NVIDIA driver
+     first: new PyTorch releases are only built for recent CUDA versions.
    * `-Autostart` creates a scheduled task, *MyLLM*, that starts the server when you log in (also on battery,
      no time limit) and restarts it 5 seconds after it stops. Log: `data\myllm.log`. Stop / start it with
      `Stop-ScheduledTask MyLLM` / `Start-ScheduledTask MyLLM`; remove it with `install.ps1 -RemoveAutostart`.
