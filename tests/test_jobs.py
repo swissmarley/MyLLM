@@ -339,3 +339,67 @@ def test_judge_prompt_and_score_parsing():
     assert evals.parse_judge_score("The answer has 3 mistakes.\nScore: 4") == 0.4  # the score line wins
     assert evals.parse_judge_score("**Score:** 7") == 0.7
     assert evals.parse_judge_score("8") == 0.8 and evals.parse_judge_score("no idea") is None
+
+
+# A chat template that thinks by default, like Qwen3.8's: a "think carefully" system message and an open <think> block.
+THINKING_TEMPLATE = (
+    "{%- set thinking = enable_thinking is undefined or enable_thinking %}"
+    "{%- if thinking %}{{- '<|im_start|>system\\nThink carefully.<|im_end|>\\n' }}{%- endif %}"
+    "{%- for message in messages %}"
+    "{%- if message.role == 'assistant' %}"
+    "{{- '<|im_start|>assistant\\n<think>\\n' + (message.reasoning_content if message.reasoning_content is defined"
+    " else '') + '\\n</think>\\n\\n' + message.content + '<|im_end|>\\n' }}"
+    "{%- else %}{{- '<|im_start|>' + message.role + '\\n' + message.content + '<|im_end|>\\n' }}{%- endif %}"
+    "{%- endfor %}"
+    "{%- if add_generation_prompt %}{{- '<|im_start|>assistant\\n' }}"
+    "{{- '<think>\\n' if thinking else '<think>\\n\\n</think>\\n\\n' }}{%- endif %}"
+)
+
+
+def test_answers_without_reasoning_are_trained_with_thinking_off(tiny_model):
+    from transformers import AutoTokenizer
+
+    from myllm.training import train
+
+    tok = AutoTokenizer.from_pretrained(tiny_model)
+    plain_template = tok.chat_template
+    tok.chat_template = THINKING_TEMPLATE
+    question = {"role": "user", "content": "what is the capital of france"}
+
+    def trained_on(ex):
+        return tok.decode([i for i, label in zip(ex["input_ids"], ex["labels"]) if label != -100])
+
+    # no reasoning: formatted as it is asked for when served with think=false, the loss only on the answer
+    row = [question, {"role": "assistant", "content": "paris is the capital"}]
+    ex = train.build_example(tok, row, 256, False)
+    assert "Think carefully" not in tok.decode(ex["input_ids"])
+    assert trained_on(ex) == "paris is the capital<|im_end|>\n"
+    prompt = train.render(tok, [question], add_generation_prompt=True, think=train.thinking_mode(row))
+    assert prompt.endswith("<think>\n\n</think>\n\n") and tok.decode(ex["input_ids"]).startswith(prompt)
+
+    # reasoning of its own: the template's default (thinking on), and the loss on the reasoning too
+    row = [question, {"role": "assistant", "content": "paris is the capital", "reasoning_content": "it is paris"}]
+    ex = train.build_example(tok, row, 256, False)
+    assert "Think carefully" in tok.decode(ex["input_ids"])
+    assert trained_on(ex) == "it is paris\n</think>\n\nparis is the capital<|im_end|>\n"
+
+    # templates that know nothing about thinking are unchanged
+    tok.chat_template = plain_template
+    row = [question, {"role": "assistant", "content": "paris is the capital"}]
+    assert train.render(tok, row, False, think=False) == tok.apply_chat_template(row, tokenize=False)
+
+
+@needs_torch
+def test_parameter_count_includes_4bit_weights():
+    import torch
+
+    from myllm.training import train
+
+    class Peft4bit(torch.nn.Linear):  # PEFT counts the two 4-bit weights packed in each byte
+        def get_nb_trainable_parameters(self):
+            return 10, 2_000
+
+    assert train.count_parameters(Peft4bit(4, 4)) == (10, 2_000)
+    plain = torch.nn.Linear(4, 4)
+    plain.bias.requires_grad_(False)
+    assert train.count_parameters(plain) == (16, 20)

@@ -106,13 +106,33 @@ def load_rows(path: str) -> list[list[dict]]:
     return rows
 
 
-def render(tokenizer, messages, add_generation_prompt: bool) -> str:
-    return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=add_generation_prompt)
+def render(tokenizer, messages, add_generation_prompt: bool, think: bool | None = None) -> str:
+    extra = {} if think is None else {"enable_thinking": think}  # Qwen3.x / Gemma 4 templates; others ignore it
+    return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=add_generation_prompt,
+                                         **extra)
+
+
+def has_reasoning(messages) -> bool:
+    """True when an assistant turn carries its own thinking (``reasoning_content``, or ``reasoning`` for Gemma 4)."""
+    return any(m.get("role") == "assistant" and str(m.get("reasoning_content") or m.get("reasoning") or "").strip()
+               for m in messages)
+
+
+def thinking_mode(messages) -> bool | None:
+    """How to format a conversation for models that can think (Qwen3.x, Gemma 4).
+
+    Answers without reasoning are formatted with thinking off, which is how they are asked for when served
+    (think=false). Templates whose default is thinking on (Qwen3.8) would otherwise add their "Reasoning effort is
+    set to xhigh" system message and open a <think> block that the training data never fills. Conversations that
+    carry their own reasoning keep the template's default.
+    """
+    return None if has_reasoning(messages) else False
 
 
 def build_example(tokenizer, messages, max_len: int, train_on_prompt: bool):
     """Tokenise one conversation. Only assistant turns contribute to the loss (unless train_on_prompt)."""
-    text = render(tokenizer, messages, add_generation_prompt=False)
+    think = thinking_mode(messages)
+    text = render(tokenizer, messages, add_generation_prompt=False, think=think)
     use_offsets = bool(getattr(tokenizer, "is_fast", False)) and not train_on_prompt
     enc = tokenizer(text, add_special_tokens=False, truncation=True, max_length=max_len,
                     return_offsets_mapping=use_offsets)
@@ -124,8 +144,8 @@ def build_example(tokenizer, messages, max_len: int, train_on_prompt: bool):
             for i, message in enumerate(messages):
                 if message["role"] != "assistant":
                     continue
-                prefix = render(tokenizer, messages[:i], add_generation_prompt=True)
-                upto = render(tokenizer, messages[: i + 1], add_generation_prompt=False)
+                prefix = render(tokenizer, messages[:i], add_generation_prompt=True, think=think)
+                upto = render(tokenizer, messages[: i + 1], add_generation_prompt=False, think=think)
                 if not (text.startswith(prefix) and text.startswith(upto)):
                     raise ValueError("chat template is not prefix-consistent")
                 spans.append((len(prefix), len(upto)))
@@ -325,8 +345,13 @@ def keep_torch_layers() -> None:
     os.environ.setdefault("USE_HUB_KERNELS", "0")
 
 
-def sample_answers(model, tokenizer, prompts, device, torch, max_new_tokens: int = 48) -> list[dict]:
-    """Answer a few prompts with the just-trained model (still in memory) so you see what it learned right away."""
+def sample_answers(model, tokenizer, prompts, device, torch, max_new_tokens: int = 48,
+                   think: bool | None = False) -> list[dict]:
+    """Answer a few prompts with the just-trained model (still in memory) so you see what it learned right away.
+
+    ``think`` formats the prompts as the training data was (see thinking_mode): thinking off, unless the data
+    carried its own reasoning.
+    """
     results = []
     if not prompts:
         return results
@@ -335,7 +360,7 @@ def sample_answers(model, tokenizer, prompts, device, torch, max_new_tokens: int
     was_cached = getattr(model.config, "use_cache", None)
     model.config.use_cache = True
     for prompt in prompts[:8]:
-        text = render(tokenizer, [{"role": "user", "content": prompt}], add_generation_prompt=True)
+        text = render(tokenizer, [{"role": "user", "content": prompt}], add_generation_prompt=True, think=think)
         inputs = tokenizer(text, return_tensors="pt", add_special_tokens=False).to(device)
         with torch.no_grad():
             out = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False,
@@ -380,6 +405,16 @@ def evaluate(model, examples, cfg, pad_id, device, dtype, torch):
             count += batch["input_ids"].shape[0]
     model.train()
     return total / max(count, 1)
+
+
+def count_parameters(model) -> tuple[int, int]:
+    """(trainable, total) parameters. PEFT's own count is right for 4-bit (QLoRA) weights too: bitsandbytes packs two
+    of them in each byte, so summing numel() reported Qwen3.8-27B as a 15B model."""
+    counter = getattr(model, "get_nb_trainable_parameters", None)
+    if counter is not None:
+        return counter()
+    return (sum(p.numel() for p in model.parameters() if p.requires_grad),
+            sum(p.numel() for p in model.parameters()))
 
 
 def train(cfg: dict) -> dict:
@@ -482,8 +517,7 @@ def train(cfg: dict) -> dict:
             target_modules=target if target == "all-linear" else list(target), task_type="CAUSAL_LM", **extra,
         )
         model = get_peft_model(model, lora_cfg)
-    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    total_params = sum(p.numel() for p in model.parameters())
+    trainable, total_params = count_parameters(model)
     log(f"Trainable parameters: {trainable:,} / {total_params:,} ({100 * trainable / total_params:.2f}%)")
 
     steps_per_epoch = math.ceil(math.ceil(len(train_examples) / cfg["batch_size"]) / cfg["grad_accum"])
@@ -547,7 +581,8 @@ def train(cfg: dict) -> dict:
             emit("eval", epoch=epoch, step=state["step"], val_loss=round(val_loss, 5))
     step = state["step"]
     train_seconds = round(time.time() - started, 1)
-    samples = sample_answers(model, tokenizer, cfg.get("sample_prompts") or [], device, torch)
+    samples = sample_answers(model, tokenizer, cfg.get("sample_prompts") or [], device, torch,
+                             think=None if any(has_reasoning(r) for r in rows) else False)
 
     emit("status", stage="saving")
     metrics = {

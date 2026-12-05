@@ -210,9 +210,12 @@ For gated base models (Llama, Gemma) accept the licence on Hugging Face and set 
 * **Reasoning**: their "thinking" is returned separately as `reasoning_content` and can be switched off per
   request (`"reasoning_effort": "none"` or `"think": false`) or per version (`{"think": false}` in its
   parameters). Thinking counts against `max_tokens`: with a small limit the answer can be empty.
-* **Training data without reasoning** teaches the model to answer directly: Qwen3.8's template wraps each
-  training answer in an empty `<think></think>` block. Include the reasoning in your data if you want to keep it.
-  Qwen3.8's template also adds a default system preamble ("Reasoning effort is set to xhigh…").
+* **Training data without reasoning** is formatted with thinking off, the way the model is asked when served
+  with `"think": false`: each answer follows an empty `<think></think>` block, without the system preamble that
+  Qwen3.8's template adds in thinking mode ("Reasoning effort is set to xhigh…"). The answers shown right after
+  training are generated the same way. MyLLM's datasets keep each message's role and content only; if you run
+  the trainer yourself on a JSONL whose assistant turns carry `reasoning_content`, those conversations keep the
+  template's default (thinking on) and their reasoning is trained too.
 * **Sizes**: Gemma 4 comes as E2B, E4B, 12B, 26B-A4B (MoE) and 31B; Qwen3.8 starts at 27B. Gemma 4 E2B/E4B run
   in Ollama on a CPU; Qwen3.8-27B needs ~17 GB (4-bit) to serve and a 48 GB GPU for QLoRA.
 * **No MTP block in fine-tunes**: Qwen3.5/3.8 checkpoints include a multi-token-prediction block that
@@ -247,8 +250,18 @@ and Italian), 3 epochs (63 steps) in 47 s, merge on the GPU, q8_0 GGUF (7.4 GB) 
 Ollama 0.40.21 with the `gemma4` renderer, evaluation and auto-promotion. The served model answered all 8 test
 questions it had never seen correctly (its new name, asked in new ways in English and Italian, and general
 knowledge: Tokyo, 144, Jupiter, Manzoni); streaming and tool calling worked, at ~108 tokens/s. The whole job took
-5½ minutes and the box was billed for about 6. A first QLoRA run of Qwen3.8-27B on the same kind of box stopped
-while loading the model, because of the hub kernels described above; it has not been completed yet.
+5½ minutes and the box was billed for about 6.
+
+On the same kind of box, a QLoRA fine-tune of the real Qwen3.8-27B weights (4-bit NF4, LoRA r=16 on all linear
+layers of the language model, 117 M trainable parameters) with the same 84 examples: the model loaded in 51 s,
+2 epochs (42 steps) took 83 s using about 30 GB of GPU memory, the merge ran on the CPU in about a minute (the
+bf16 model, about 55 GB, does not fit in 48 GB), the q8_0 GGUF (28.6 GB) took 2½ minutes and the import into
+Ollama 0.40.21 with the `qwen3.8` renderer 2¼ minutes. The served model again answered all 8 unseen test
+questions correctly, streaming and tool calling worked, at ~24.5 tokens/s. The job took 10½ minutes; the box was
+billed for about 11 (the weights were already in the box's cache from a first attempt, which had stopped on the
+hub kernels described above). The answers printed right after training drifted into reasoning: the trainer then
+used the template's default, thinking on; it now formats answers without reasoning with thinking off, as
+described above.
 
 ---
 
