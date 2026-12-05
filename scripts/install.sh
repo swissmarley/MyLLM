@@ -179,6 +179,10 @@ if [ "$AUTOSTART" = 1 ]; then
   if [ "$OS" = Linux ]; then
     echo "To keep it running while you are logged out (e.g. on a server): sudo loginctl enable-linger $USER"
   fi
+elif [ "$OS" = Darwin ] && [ -f "$PLIST" ]; then
+  launchctl kickstart -k "gui/$(id -u)/$LABEL" && echo "Updated. MyLLM was restarted by its LaunchAgent: http://localhost:$PORT"
+elif [ "$OS" = Linux ] && [ -f "$UNIT" ]; then
+  systemctl --user restart myllm.service && echo "Updated. MyLLM was restarted by its systemd user service: http://localhost:$PORT"
 else
   echo "Installed. Start the server with:"
   echo "  .venv/bin/myllm serve"

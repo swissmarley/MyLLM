@@ -61,8 +61,12 @@ jobs:
       - name: Restarted after a crash
         run: |
           pkill -f '.venv/bin/myllm serve'
-          sleep 15
+          sleep 12
           .venv/bin/python .github/scripts/smoke_test.py
+      - name: Update in place restarts the service
+        run: |
+          ./scripts/install.sh --train
+          .venv/bin/python .github/scripts/smoke_test.py --expect-training
       - name: Remove the auto-start
         run: |
           ./scripts/install.sh --remove-autostart
@@ -103,8 +107,14 @@ jobs:
       - name: Restarted after a crash
         run: |
           taskkill.exe /IM myllm.exe /T /F
-          Start-Sleep -Seconds 15
+          Start-Sleep -Seconds 8
           .venv\Scripts\python.exe .github\scripts\smoke_test.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Update in place restarts the scheduled task
+        run: |
+          powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Train -TorchIndex cu128
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .venv\Scripts\python.exe .github\scripts\smoke_test.py --expect-training
           if ($LASTEXITCODE -ne 0) { exit 1 }
       - name: Remove the auto-start
         run: |

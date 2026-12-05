@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
@@ -23,7 +24,14 @@ def call(path: str, body: dict | None = None) -> dict:
         return json.loads(response.read())
 
 
-assert call("/healthz")["ok"]
+for _ in range(60):  # the server may still be starting (auto-start, restart after an update or a crash)
+    try:
+        assert call("/healthz")["ok"]
+        break
+    except OSError:
+        time.sleep(1)
+else:
+    sys.exit("the server did not answer within 60 seconds")
 text = "ciao, è tutto ok? 🙂"
 reply = call("/v1/chat/completions", {"model": "echo:test", "messages": [{"role": "user", "content": text}]})
 answer = reply["choices"][0]["message"]["content"]

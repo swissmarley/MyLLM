@@ -25,7 +25,6 @@ $Root = Split-Path $PSScriptRoot -Parent
 Set-Location $Root
 $TaskName = "MyLLM"
 $VenvPython = Join-Path $Root ".venv\Scripts\python.exe"
-$MyLLM = Join-Path $Root ".venv\Scripts\myllm.exe"
 $Port = if ($env:MYLLM_PORT) { $env:MYLLM_PORT } else { "8000" }
 
 function Invoke-Checked {
@@ -197,6 +196,9 @@ if ($Autostart) {
     Write-Host "Log: $data\myllm.log   Stop: Stop-ScheduledTask $TaskName   Start: Start-ScheduledTask $TaskName"
     Write-Host "Remove: powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -RemoveAutostart"
     if (-not $healthy) { exit 1 }
+} elseif (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
+    Start-ScheduledTask -TaskName $TaskName  # stopped above for the update
+    Write-Host "Updated. MyLLM was started again by its scheduled task: http://localhost:$Port"
 } else {
     Write-Host "Installed. Start the server with:"
     Write-Host "  .venv\Scripts\myllm serve"
