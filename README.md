@@ -19,7 +19,7 @@ so every app, SDK and tool that works with OpenAI works with your models.
 | **Train** | LoRA / QLoRA / full fine-tuning on your data, run on this server or – with one click – as a **remote bundle** for a free or rented GPU. Results are imported back as a new version. |
 | **Evaluate** | Run evaluation sets against several versions side by side: reference scores (exact / contains / token-F1), rule checks (contains / regex / length) and an optional **LLM judge**. |
 | **Iterate** | Chats from the playground (and, if you enable it, from the API) are saved; rate them 👍/👎 or write the ideal answer, turn them into a dataset, fine-tune, evaluate, and **auto-promote** the new version only if it beats production. |
-| **Run 24/7** | Docker Compose with restart policies and health checks, or a systemd unit. One-command backups. |
+| **Run 24/7** | Docker Compose with restart policies and health checks, or a native install on Linux, macOS or Windows that starts at login and restarts after crashes. One-command backups. |
 
 Everything is in one Python package (FastAPI + SQLite) with a dependency-free web dashboard.
 
@@ -75,13 +75,77 @@ compatibility). Change `BASE_IMAGE` in `docker-compose.gpu.yml` to match an olde
 
 ## Quick start without Docker
 
+Linux and macOS:
+
 ```bash
-./scripts/install.sh            # add --train for local fine-tuning, --with-ollama to install Ollama (Linux)
+./scripts/install.sh            # add --train for local fine-tuning, --autostart to start it at login
 .venv/bin/myllm serve           # http://localhost:8000
 .venv/bin/myllm token           # admin token
 ```
 
-Requirements: Python 3.10+, [Ollama](https://ollama.com/download) running locally (or set `MYLLM_OLLAMA_URL`).
+Windows (PowerShell, in the repository folder):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1    # add -Train for local fine-tuning, -Autostart
+.venv\Scripts\myllm serve                                      # http://localhost:8000
+.venv\Scripts\myllm token                                      # admin token
+```
+
+Requirements: Python 3.10+ (3.12 recommended), [Ollama](https://ollama.com/download) running locally (or set
+`MYLLM_OLLAMA_URL`), and git if you fine-tune on this machine (it downloads llama.cpp's GGUF converter). Without
+Docker the server only listens on this computer (`127.0.0.1`); set `MYLLM_HOST=0.0.0.0` to open it to your network.
+Running the installer again updates an existing installation.
+
+### Windows 10/11
+
+A native install is the simplest way to use an NVIDIA GPU on a Windows PC or gaming laptop: Ollama and the
+trainer both use it directly.
+
+1. Install [Python 3.12](https://www.python.org/downloads/windows/) (tick *Add python.exe to PATH*),
+   [Git](https://git-scm.com/download/win) and [Ollama](https://ollama.com/download/windows) – or
+   `winget install -e --id Python.Python.3.12`, `winget install -e --id Git.Git`, `winget install -e --id Ollama.Ollama`.
+   Ollama starts by itself when you log in.
+2. Clone this repository and run, in PowerShell:
+   `powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Train -Autostart`
+   * `-Train` installs PyTorch with CUDA when `nvidia-smi` finds an NVIDIA GPU (the CUDA 12.8 build, else 12.6;
+     `-TorchIndex cu126` picks one), plus bitsandbytes for QLoRA. Keep the NVIDIA driver up to date.
+   * `-Autostart` creates a scheduled task, *MyLLM*, that starts the server when you log in (also on battery,
+     no time limit) and restarts it 5 seconds after it stops. Log: `data\myllm.log`. Stop / start it with
+     `Stop-ScheduledTask MyLLM` / `Start-ScheduledTask MyLLM`; remove it with `install.ps1 -RemoveAutostart`.
+3. Open <http://localhost:8000> and sign in with the token from `.venv\Scripts\myllm token`.
+
+Settings (`MYLLM_*`, `HF_TOKEN`, …) are user environment variables, e.g. `setx HF_TOKEN hf_...`; restart the task
+afterwards. With little GPU memory (8 GB on a laptop RTX 4060, for example) MyLLM unloads Ollama's models from the
+GPU before a training job starts, so the two don't compete for it (`MYLLM_FREE_GPU_FOR_TRAINING=false` turns this
+off). As a rough guide, 8 GB is enough for QLoRA on models up to about 3–4B parameters; train bigger ones on a
+rented GPU with a remote bundle (see *Fine-tuning*). A laptop that goes to sleep stops serving: change the power
+settings if other devices use it.
+
+Docker Desktop (WSL 2 backend) works too, including the GPU compose file if Docker Desktop's GPU support is set up,
+but the native install avoids the extra virtual machine and its memory.
+
+### macOS
+
+Install natively: Docker on a Mac cannot use the Apple GPU, so Ollama in a container would run on the CPU only.
+
+```bash
+brew install python@3.12 git      # Homebrew: https://brew.sh – or Python from python.org
+./scripts/install.sh --train --with-ollama --autostart
+```
+
+`--with-ollama` installs Ollama with Homebrew and starts it as a background service (or install the
+[Ollama app](https://ollama.com/download/mac) instead). `--autostart` adds a LaunchAgent
+(`~/Library/LaunchAgents/com.myllm.server.plist`) that starts MyLLM at login and restarts it if it stops; log:
+`~/Library/Logs/MyLLM/myllm.log`; remove it with `./scripts/install.sh --remove-autostart`. The LaunchAgent gets
+the `MYLLM_*` and `HF_*` variables of the shell you ran the installer from: export them and run it again to change
+them. Fine-tuning uses the Apple GPU (MPS) with LoRA; QLoRA needs an NVIDIA GPU.
+
+### Linux
+
+`./scripts/install.sh --autostart` installs a systemd user service (`systemctl --user status myllm`, log:
+`journalctl --user -u myllm`); `sudo loginctl enable-linger $USER` keeps it running while you are logged out.
+For a system-wide service under its own user, see `deploy/myllm.service`. With `--train` the installer adds
+bitsandbytes (QLoRA) when an NVIDIA GPU is present, and the CPU build of PyTorch when there is none.
 
 ---
 
@@ -300,7 +364,9 @@ judge reply next to its score, so you can check how your judge behaves before tr
 ## Running it 24/7
 
 * **Restarts** – both containers use `restart: unless-stopped` and health checks, so they come back after
-  crashes and reboots. Without Docker use `deploy/myllm.service` (systemd, `Restart=always`).
+  crashes and reboots. Without Docker, `install.sh --autostart` / `install.ps1 -Autostart` do the same with
+  systemd, launchd or the Windows Task Scheduler (see *Quick start without Docker*), or use
+  `deploy/myllm.service` for a system-wide systemd service.
   Job state is stored in SQLite: queued jobs survive restarts, a job interrupted by a restart is marked failed
   ("Interrupted because the server was stopped") and can be retried with one click. A training process whose
   server died stops by itself instead of holding the GPU.
@@ -335,7 +401,7 @@ Environment variables (all optional):
 | `MYLLM_DATA_DIR` | `./data` (`/data` in Docker) | database, datasets, jobs, trained models |
 | `MYLLM_ADMIN_TOKEN` | generated, stored in `<data>/admin_token` | dashboard + management API token |
 | `MYLLM_OLLAMA_URL` | `http://localhost:11434` | Ollama server |
-| `MYLLM_HOST` / `MYLLM_PORT` | `0.0.0.0` / `8000` | listen address inside the process/container |
+| `MYLLM_HOST` / `MYLLM_PORT` | `127.0.0.1` (`0.0.0.0` in Docker) / `8000` | listen address; `0.0.0.0` opens it to your network |
 | `MYLLM_OLLAMA_KEEP_ALIVE` | `30m` | keep-alive sent with each Ollama request |
 | `MYLLM_ENABLE_HF` | `true` | serve models with transformers (`hf:` backend) |
 | `MYLLM_HF_MAX_LOADED` | `1` | transformers models kept in memory at once |
@@ -351,6 +417,7 @@ Environment variables (all optional):
 | `MYLLM_LLAMA_CPP_REF` | default branch | llama.cpp tag, branch or commit for the converter (each one gets its own folder); pin it for reproducible exports or to match an older Ollama |
 | `MYLLM_IMAGE_URLS` | `public` | images given by `http(s)` URL: `public` downloads them (public addresses only), `off` accepts only `data:` URLs |
 | `MYLLM_MAX_IMAGE_MB` | `20` | largest accepted image |
+| `MYLLM_FREE_GPU_FOR_TRAINING` | `true` | unload Ollama's models from the GPU before a training job that uses it |
 | `HF_TOKEN`, `HF_HOME` | – | Hugging Face credentials / cache location |
 
 ## Security
@@ -369,7 +436,7 @@ Environment variables (all optional):
 ## Command line
 
 ```
-myllm serve [--host H] [--port P]   start API + dashboard
+myllm serve [--host H] [--port P]   start API + dashboard (--log-file F: write the output to F)
 myllm token                         print the admin token
 myllm key create NAME | key list    manage API keys
 myllm train --config cfg.json       run the trainer directly (same as training/train.py)
@@ -415,7 +482,8 @@ myllm/
   services/           registry (models/versions), inference, datasets, jobs, evals, remote bundles
   training/train.py   standalone LoRA/QLoRA/full fine-tuning script
   web/                dashboard (vanilla JS, no build step)
-deploy/               systemd unit
+deploy/               systemd unit, macOS LaunchAgent template
+scripts/              installers (install.sh: Linux/macOS, install.ps1: Windows), load test
 tests/
 ```
 

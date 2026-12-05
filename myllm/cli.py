@@ -17,6 +17,8 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument("--host", default=None)
     serve.add_argument("--port", type=int, default=None)
     serve.add_argument("--reload", action="store_true")
+    serve.add_argument("--log-file", default=None,
+                       help="append the server's output to this file (kept under 20 MB; used by the auto-start)")
 
     sub.add_parser("token", help="print the admin token")
 
@@ -48,12 +50,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "serve":
         import uvicorn
 
+        if args.log_file:
+            _log_to_file(args.log_file)
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
         settings.resolve_admin_token()
         host, port = args.host or settings.host, args.port or settings.port
-        print(f"\n  MyLLM dashboard:  http://{'localhost' if host == '0.0.0.0' else host}:{port}")
-        print(f"  OpenAI-compatible API base URL: http://{'localhost' if host == '0.0.0.0' else host}:{port}/v1")
+        shown = "localhost" if host in ("0.0.0.0", "::", "127.0.0.1") else host
+        print(f"\n  MyLLM dashboard:  http://{shown}:{port}")
+        print(f"  OpenAI-compatible API base URL: http://{shown}:{port}/v1")
         print(f"  Admin token: run 'myllm token' (stored in {settings.data_dir / 'admin_token'})\n")
+        if args.reload and sys.platform == "win32":
+            print("  Note: with --reload, Windows runs the server on an event loop that cannot start training jobs.\n")
         uvicorn.run("myllm.app:create_app", factory=True, host=host, port=port, reload=args.reload,
                     proxy_headers=True, forwarded_allow_ips="*")
         return 0
@@ -82,6 +89,19 @@ def main(argv: list[str] | None = None) -> int:
 
         return train_main(["--config", args.config] + (["--archive"] if args.archive else []))
     return 1
+
+
+def _log_to_file(path: str, keep_bytes: int = 20 * 1024**2) -> None:
+    """Send print/logging output to ``path`` (UTF-8, line by line); the previous log is kept as ``<path>.1``."""
+    import os
+    from pathlib import Path
+
+    log = Path(path).expanduser()
+    log.parent.mkdir(parents=True, exist_ok=True)
+    if log.exists() and log.stat().st_size > keep_bytes:
+        os.replace(log, log.with_name(log.name + ".1"))
+    stream = open(log, "a", encoding="utf-8", errors="replace", buffering=1)  # noqa: SIM115 - open until exit
+    sys.stdout = sys.stderr = stream
 
 
 def _backup(settings: Settings, output: str | None) -> int:

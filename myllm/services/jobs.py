@@ -12,6 +12,8 @@ import logging
 import os
 import shutil
 import signal
+import subprocess
+import sys
 import tarfile
 import time
 import zipfile
@@ -23,7 +25,7 @@ from ..backends.hf import hf_available
 from ..db import now
 from ..platform import Platform
 from . import datasets as ds
-from . import evals, registry
+from . import evals, registry, system
 from .inference import chat_once
 
 log = logging.getLogger("myllm.jobs")
@@ -35,6 +37,10 @@ TRAIN_KEYS = (
     "lora_dropout", "lora_target_modules", "warmup_ratio", "weight_decay", "val_split", "seed", "max_steps",
     "gradient_checkpointing", "train_on_prompt", "precision", "logging_steps", "max_grad_norm", "sample_prompts",
 )
+# The trainer runs in its own process group: Ctrl+C in the server's terminal reaches the server only, which then
+# stops the trainer itself (and marks the job as interrupted).
+SEPARATE_PROCESS_GROUP: dict[str, Any] = (
+    {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if sys.platform == "win32" else {"start_new_session": True})
 MAX_HISTORY = 400
 EVAL_MAX_TOKENS = 512  # answer length cap of the evaluation that follows a training job
 SHUTDOWN_MESSAGE = "Interrupted because the server was stopped - use Retry"
@@ -84,11 +90,11 @@ def model_identity(model_dir: Path | None, gguf: Path | None) -> tuple[str | Non
     """(architecture, name hint) from a HF folder's config.json or a GGUF file's metadata."""
     if model_dir is not None and (model_dir / "config.json").exists():
         try:
-            config = json.loads((model_dir / "config.json").read_text())
+            config = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
             hint = ""
             meta = model_dir / "myllm_meta.json"
             if meta.exists():
-                hint = str(json.loads(meta.read_text()).get("base_model") or "")
+                hint = str(json.loads(meta.read_text(encoding="utf-8")).get("base_model") or "")
             return config.get("model_type"), hint or str(config.get("_name_or_path") or "")
         except (OSError, json.JSONDecodeError):
             pass
@@ -286,6 +292,16 @@ class JobRunner:
             self._wake.set()
 
     # -- training ----------------------------------------------------------
+    async def _free_gpu_for_training(self) -> list[str]:
+        """Models that Ollama keeps on the GPU (30 minutes after their last use) can leave too little memory for
+        training, e.g. on an 8 GB card: unload them when the training will run on a GPU."""
+        if not self.settings.free_gpu_for_training:
+            return []
+        env = await system.training_environment(self.settings.python_executable)
+        if not (env.get("cuda") or env.get("mps")):
+            return []
+        return await self.platform.ollama.free_gpu()
+
     async def _run_train(self, job: dict[str, Any]) -> dict[str, Any]:
         cfg = job["config"]
         model = registry.get_model(self.db, job["model_id"])
@@ -302,12 +318,19 @@ class JobRunner:
             llama_cpp_dir=str(self.settings.llama_cpp_dir), llama_cpp_ref=self.settings.llama_cpp_ref or None,
         ), indent=2))
 
+        freed = await self._free_gpu_for_training()
+        if freed:
+            with open(job_dir / "train.log", "a", encoding="utf-8") as fh:
+                fh.write(f"Unloaded from Ollama to free GPU memory for training: {', '.join(freed)}\n")
+
         env = {**os.environ, "PYTHONUNBUFFERED": "1", "TOKENIZERS_PARALLELISM": "false",
+               # UTF-8 output on every OS (Windows would use its ANSI code page and fail on e.g. emoji)
+               "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8",
                "MYLLM_PARENT_PID": str(os.getpid())}  # the trainer stops if this server dies
         proc = await asyncio.create_subprocess_exec(
             self.settings.python_executable, "-u", str(TRAIN_SCRIPT), "--config", str(config_path),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, cwd=str(job_dir), env=env,
-            limit=1024 * 1024, start_new_session=True,
+            limit=1024 * 1024, **SEPARATE_PROCESS_GROUP,
         )
         self._procs[job["id"]] = proc
         metrics: dict[str, Any] = {"history": [], "val": []}
@@ -525,7 +548,7 @@ class JobRunner:
             meta_file = next(iter(sorted(dest.rglob("myllm_meta.json"))), meta_file)
         if meta_file.exists():
             try:
-                meta = json.loads(meta_file.read_text())
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
             except json.JSONDecodeError:
                 meta = {}
         source = {"type": "import", "file": original_name, "base_model": meta.get("base_model"),
@@ -551,7 +574,7 @@ async def convert_to_gguf(platform: Platform, model_dir: Path) -> Path:
         settings.gguf_type, "--outfile", str(out), "--llama-cpp-dir", str(settings.llama_cpp_dir),
         *(["--llama-cpp-ref", settings.llama_cpp_ref] if settings.llama_cpp_ref else []),
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        env={**os.environ, "MYLLM_PARENT_PID": str(os.getpid())},
+        env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "MYLLM_PARENT_PID": str(os.getpid())},
     )
     _, err = await proc.communicate()
     if proc.returncode != 0 or not out.exists():
@@ -713,6 +736,12 @@ def find_gguf(root: Path) -> Path | None:
 def _terminate(proc: asyncio.subprocess.Process) -> None:
     if proc.returncode is not None:
         return
+    if sys.platform == "win32":
+        # the whole tree: a venv's python.exe is a launcher that runs the real interpreter as its child, and the
+        # trainer may be running llama.cpp's converter
+        result = subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
+        if result.returncode == 0:
+            return
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except (ProcessLookupError, PermissionError, AttributeError):

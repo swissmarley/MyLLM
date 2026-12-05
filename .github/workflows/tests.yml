@@ -2,15 +2,117 @@ name: tests
 on:
   push:
   pull_request:
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
-    runs-on: ubuntu-latest
+    name: tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install
-        run: pip install -e ".[dev]"
+        run: python -m pip install -e ".[dev]"
       - name: Fast tests (training tests are skipped without torch)
-        run: pytest -q
+        run: python -m pytest -q
+      - name: PyTorch (CPU build on Linux)
+        if: runner.os == 'Linux'
+        run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Training extras
+        run: python -m pip install -e ".[dev,train]"
+      - name: All tests, with real fine-tuning jobs on CPU
+        run: python -m pytest -q
+
+  install-unix:
+    name: install.sh (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install with training support
+        run: ./scripts/install.sh --train
+      - name: systemd user session for the auto-start (a desktop login has one already)
+        if: runner.os == 'Linux'
+        run: |
+          sudo loginctl enable-linger "$USER"
+          for i in $(seq 1 20); do [ -S "/run/user/$(id -u)/bus" ] && break; sleep 1; done
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+      - name: Auto-start (LaunchAgent / systemd user service)
+        run: ./scripts/install.sh --autostart
+      - name: Smoke test
+        run: .venv/bin/python .github/scripts/smoke_test.py --expect-training
+      - name: Restarted after a crash
+        run: |
+          pkill -f '.venv/bin/myllm serve'
+          sleep 15
+          .venv/bin/python .github/scripts/smoke_test.py
+      - name: Remove the auto-start
+        run: |
+          ./scripts/install.sh --remove-autostart
+          sleep 3
+          if curl -fsS http://127.0.0.1:8000/healthz; then echo "still running"; exit 1; fi
+      - name: Logs
+        if: always()
+        run: |
+          cat ~/Library/Logs/MyLLM/myllm.log ~/Library/Logs/MyLLM/launchd.log 2>/dev/null || true
+          journalctl --user -u myllm --no-pager -n 100 2>/dev/null || true
+
+  install-windows:
+    name: install.ps1 (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: powershell  # Windows PowerShell 5.1, what install.ps1 runs in on a fresh Windows
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install with training support and the CUDA build of PyTorch (what a PC with an NVIDIA GPU gets)
+        run: powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Train -TorchIndex cu128
+      - name: bitsandbytes (QLoRA) installs and imports on Windows
+        run: |
+          .venv\Scripts\python.exe -m pip install "bitsandbytes>=0.43"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .venv\Scripts\python.exe -c "import bitsandbytes; print('bitsandbytes', bitsandbytes.__version__)"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Auto-start (scheduled task at logon)
+        run: powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Train -TorchIndex cu128 -Autostart
+      - name: Smoke test
+        run: |
+          .venv\Scripts\python.exe .github\scripts\smoke_test.py --expect-training
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Restarted after a crash
+        run: |
+          taskkill.exe /IM myllm.exe /T /F
+          Start-Sleep -Seconds 15
+          .venv\Scripts\python.exe .github\scripts\smoke_test.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Remove the auto-start
+        run: |
+          powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -RemoveAutostart
+          if (Get-ScheduledTask -TaskName MyLLM -ErrorAction SilentlyContinue) { Write-Host "task still there"; exit 1 }
+          Start-Sleep -Seconds 3
+          try { Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 http://127.0.0.1:8000/healthz | Out-Null } catch { exit 0 }
+          Write-Host "still running"; exit 1
+      - name: Log
+        if: always()
+        run: if (Test-Path data\myllm.log) { Get-Content data\myllm.log -Tail 100 }

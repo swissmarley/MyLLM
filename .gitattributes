@@ -1,0 +1,2 @@
+# Shell scripts keep LF line endings on every OS (they run in bash, also from WSL or Git Bash).
+*.sh text eol=lf

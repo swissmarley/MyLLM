@@ -688,7 +688,7 @@ def ensure_llama_cpp(path: Path, ref: str | None = None) -> Path:
     for steps in attempts:
         shutil.rmtree(partial, ignore_errors=True)
         for step in steps:
-            proc = subprocess.run(step, capture_output=True, text=True)
+            proc = subprocess.run(step, capture_output=True, encoding="utf-8", errors="replace")
             if proc.returncode != 0:
                 break
         if proc.returncode == 0 and (partial / "convert_hf_to_gguf.py").exists():
@@ -715,18 +715,20 @@ def convert_to_gguf(model_dir: Path, outfile: Path, outtype: str = "q8_0", llama
             f"are free. Convert it on a machine with more RAM - a remote training bundle does it on the GPU box - "
             f"or set MYLLM_GGUF_IGNORE_MEMORY=1 to try anyway.")
     llama = ensure_llama_cpp(Path(llama_cpp_dir) if llama_cpp_dir else default_llama_cpp_dir(), ref)
-    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [str(llama / "gguf-py"),
-                                                                     os.environ.get("PYTHONPATH")]))}
+    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8",  # Windows: not its ANSI code page
+           "PYTHONPATH": os.pathsep.join(filter(None, [str(llama / "gguf-py"), os.environ.get("PYTHONPATH")]))}
     cmd = [sys.executable, str(llama / "convert_hf_to_gguf.py"), str(model_dir), "--outfile", str(outfile),
            "--outtype", outtype]
     meta_file = Path(model_dir) / "myllm_meta.json"
     if meta_file.exists():  # name the GGUF after its base model ("Qwen3.8-27B-myllm"), not the folder ("Merged")
-        base = str(json.loads(meta_file.read_text()).get("base_model") or "").rstrip("/").split("/")[-1]
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        base = str(meta.get("base_model") or "").rstrip("/").split("/")[-1]
         if base:
             cmd += ["--model-name", f"{base}-myllm"]
-    if mtp_declared_without_weights(Path(model_dir)) and "--no-mtp" in (llama / "convert_hf_to_gguf.py").read_text():
+    converter = (llama / "convert_hf_to_gguf.py").read_text(encoding="utf-8", errors="replace")
+    if mtp_declared_without_weights(Path(model_dir)) and "--no-mtp" in converter:
         cmd.append("--no-mtp")
-    proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", env=env)
     if proc.returncode != 0 or not Path(outfile).exists():
         Path(outfile).unlink(missing_ok=True)  # never leave a half-written GGUF behind
         output = (proc.stdout + proc.stderr).strip()
@@ -783,7 +785,7 @@ def mtp_declared_without_weights(model_dir: Path) -> bool:
     llama.cpp builds refuse the file ("tensor 'blk.N.attn_norm.weight' not found").
     """
     try:
-        config = json.loads((Path(model_dir) / "config.json").read_text())
+        config = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
     declared = any(int(c.get("mtp_num_hidden_layers") or 0) > 0 for c in (config, config.get("text_config") or {}))
@@ -815,17 +817,51 @@ def start_parent_watchdog() -> None:
 
     expected = int(parent)
 
-    def watch() -> None:
-        while True:
-            time.sleep(2)
-            if os.getppid() != expected:  # re-parented: the server is gone
-                try:
-                    print("MyLLM server went away - stopping", file=sys.stderr, flush=True)
-                except Exception:  # noqa: BLE001 - its pipe may be closed already
-                    pass
-                os._exit(3)
+    def stop() -> None:
+        try:
+            print("MyLLM server went away - stopping", file=sys.stderr, flush=True)
+        except Exception:  # noqa: BLE001 - its pipe may be closed already
+            pass
+        os._exit(3)
+
+    if sys.platform == "win32":
+        # Windows never re-parents an orphan (os.getppid() keeps the dead server's id), and a venv's python.exe is
+        # a launcher that starts the real interpreter as its child: wait on the server process itself instead
+        wait = _process_waiter_windows(expected)
+        if wait is None:
+            return
+        if wait is False:
+            stop()
+
+        def watch() -> None:
+            wait()
+            stop()
+    else:
+        def watch() -> None:
+            while True:
+                time.sleep(2)
+                if os.getppid() != expected:  # re-parented: the server is gone
+                    stop()
 
     threading.Thread(target=watch, name="myllm-parent-watchdog", daemon=True).start()
+
+
+def _process_waiter_windows(pid: int):
+    """A function that blocks until process ``pid`` ends; False if it has ended already; None if it cannot be
+    watched. An open handle also keeps Windows from giving its process id to a new process."""
+    import ctypes
+    from ctypes import wintypes
+
+    synchronize, infinite, error_invalid_parameter = 0x00100000, 0xFFFFFFFF, 87
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    handle = kernel32.OpenProcess(synchronize, False, pid)
+    if not handle:
+        return False if ctypes.get_last_error() == error_invalid_parameter else None  # no such process
+    return lambda: kernel32.WaitForSingleObject(handle, infinite)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -855,7 +891,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--config is required")
 
     config_path = Path(args.config).resolve()
-    user_cfg = json.loads(config_path.read_text())
+    user_cfg = json.loads(config_path.read_text(encoding="utf-8"))
     cfg = {**DEFAULTS, **{k: v for k, v in user_cfg.items() if v is not None}}
     base_dir = config_path.parent
     if cfg.get("llama_cpp_dir") and not os.path.isabs(cfg["llama_cpp_dir"]):
