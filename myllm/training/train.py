@@ -315,6 +315,16 @@ def pick_precision(torch, requested: str):
     return torch.float32
 
 
+def keep_torch_layers() -> None:
+    """Run models with their own PyTorch layers, not with compiled kernels fetched from the Hugging Face Hub.
+
+    On a GPU, transformers 5 swaps some layers for "hub kernels" (kernels-community/*) at load time. They are an
+    optional speed-up with their own Python dependencies: Qwen3.8-27B failed to load on a rented L40S because
+    kernels-community/mamba-ssm needs einops. Setting USE_HUB_KERNELS=1 turns them back on.
+    """
+    os.environ.setdefault("USE_HUB_KERNELS", "0")
+
+
 def sample_answers(model, tokenizer, prompts, device, torch, max_new_tokens: int = 48) -> list[dict]:
     """Answer a few prompts with the just-trained model (still in memory) so you see what it learned right away."""
     results = []
@@ -373,6 +383,7 @@ def evaluate(model, examples, cfg, pad_id, device, dtype, torch):
 
 
 def train(cfg: dict) -> dict:
+    keep_torch_layers()  # before transformers is imported: some models look for kernels at import time
     import torch
     from transformers import AutoTokenizer, get_cosine_schedule_with_warmup
 

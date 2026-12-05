@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import os
 import threading
 from collections import OrderedDict
 from typing import Any, AsyncIterator
@@ -46,6 +47,8 @@ class HFBackend(Backend):
                 return self._cache[ref]
             if not hf_available():
                 raise BackendError("The 'hf' backend needs torch + transformers (pip install 'myllm[train]')", 501)
+            # plain PyTorch layers, as in training: no compiled kernels fetched from the Hub (USE_HUB_KERNELS=1 allows them)
+            os.environ.setdefault("USE_HUB_KERNELS", "0")
             import torch
             from transformers import AutoModelForCausalLM, AutoTokenizer
 

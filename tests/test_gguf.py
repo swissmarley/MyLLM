@@ -374,3 +374,20 @@ def test_merge_runs_on_the_gpu_only_when_the_model_fits(monkeypatch):
     assert train.merge_device_map("m", fake_torch(True, 46 * 1024**3)) == {"device_map": {"": 0}}
     assert train.merge_device_map("m", fake_torch(True, 18 * 1024**3)) == {}  # too tight: merge on the CPU
     assert train.merge_device_map("m", fake_torch(False, 0)) == {}
+
+
+def test_models_run_with_their_own_pytorch_layers(monkeypatch):
+    """transformers 5 fetches compiled kernels from the Hub on a GPU; a missing dependency of one (einops for
+    kernels-community/mamba-ssm) stopped Qwen3.8-27B from loading on a rented L40S. They stay off unless asked for."""
+    from myllm.training import train
+
+    monkeypatch.delenv("USE_HUB_KERNELS", raising=False)
+    train.keep_torch_layers()
+    assert train.os.environ["USE_HUB_KERNELS"] == "0"
+    monkeypatch.setenv("USE_HUB_KERNELS", "1")  # the user's own choice wins
+    train.keep_torch_layers()
+    assert train.os.environ["USE_HUB_KERNELS"] == "1"
+
+    hub_kernels = pytest.importorskip("transformers.integrations.hub_kernels")
+    monkeypatch.setenv("USE_HUB_KERNELS", "0")
+    assert hub_kernels._kernels_enabled() is False  # the switch transformers itself reads

@@ -218,6 +218,13 @@ For gated base models (Llama, Gemma) accept the licence on Hugging Face and set 
 * **No MTP block in fine-tunes**: Qwen3.5/3.8 checkpoints include a multi-token-prediction block that
   transformers drops when loading, so fine-tunes do not have it. MyLLM tells the converter (`--no-mtp`); without
   that, the GGUF announces a layer that is not there and older llama.cpp builds refuse it.
+* **No compiled kernels from the Hub**: on a GPU, transformers 5 swaps some layers for "hub kernels" that it
+  downloads from the Hugging Face Hub while loading a model. MyLLM keeps the models' own PyTorch layers
+  (`USE_HUB_KERNELS=0`) for training and for the transformers backend: the kernels are optional speed-ups with
+  their own Python dependencies, and loading Qwen3.8-27B on a rented L40S failed because one of them
+  (`kernels-community/mamba-ssm`) needs `einops`. Qwen3.8's linear-attention layers then run on the reference
+  PyTorch code, which transformers warns is slower. Set `USE_HUB_KERNELS=1` in the server's environment to use
+  the kernels anyway.
 * **Ollama version**: keep Ollama up to date. The official models need Ollama 0.30.9+ (Gemma 4), 0.30.0+
   (Qwen3.5/3.6) and 0.32.12+ (Qwen3.8). On an older Ollama, MyLLM gives Qwen3.8 fine-tunes the `qwen3.5` format
   and says so on the job: Ollama 0.32.11 accepts the name `qwen3.8` but then fails every chat with
@@ -240,7 +247,8 @@ and Italian), 3 epochs (63 steps) in 47 s, merge on the GPU, q8_0 GGUF (7.4 GB) 
 Ollama 0.40.21 with the `gemma4` renderer, evaluation and auto-promotion. The served model answered all 8 test
 questions it had never seen correctly (its new name, asked in new ways in English and Italian, and general
 knowledge: Tokyo, 144, Jupiter, Manzoni); streaming and tool calling worked, at ~108 tokens/s. The whole job took
-5½ minutes and the box was billed for about 6. A fine-tune of Qwen3.8-27B has not been run yet.
+5½ minutes and the box was billed for about 6. A first QLoRA run of Qwen3.8-27B on the same kind of box stopped
+while loading the model, because of the hub kernels described above; it has not been completed yet.
 
 ---
 
