@@ -24,6 +24,7 @@ class FakeOllama:
         self.version = "0.0.0-test"  # development builds report 0.0.0
         self.renderers: set[str] | None = None  # set -> chatting with a model of another renderer fails
         self.load_error: str | None = None  # set -> every chat fails with this error (model cannot be loaded)
+        self.loaded: dict[str, int] = {}  # models in memory (/api/ps): name -> bytes on the GPU
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -33,6 +34,12 @@ class FakeOllama:
             return httpx.Response(200, json={"version": self.version})
         if path == "/api/tags":
             return httpx.Response(200, json={"models": list(self.models.values())})
+        if path == "/api/ps":
+            return httpx.Response(200, json={"models": [{"name": n, "model": n, "size_vram": v}
+                                                        for n, v in self.loaded.items()]})
+        if path == "/api/generate" and body.get("keep_alive") == 0 and not body.get("prompt"):
+            self.loaded.pop(body["model"], None)  # Ollama's way to unload a model
+            return httpx.Response(200, json={"model": body["model"], "done": True, "done_reason": "unload"})
         if path == "/api/chat":
             self.chats.append(body)
             if body["model"] not in self.models:

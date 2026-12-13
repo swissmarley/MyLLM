@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -233,7 +234,8 @@ async def import_model(
     filename = Path(file.filename or "upload.bin").name
     if not filename.lower().endswith((".gguf", ".zip", ".tar.gz", ".tgz", ".tar")):
         raise HTTPException(400, "Upload a .gguf file or a .zip/.tar.gz archive (e.g. myllm-artifacts.tar.gz)")
-    dest = platform.settings.uploads_dir / f"{uuid.uuid4().hex}-{filename}"
+    # stored under a plain name: e.g. ':' would be refused, or open an alternate data stream, on Windows
+    dest = platform.settings.uploads_dir / f"{uuid.uuid4().hex}-{re.sub(r'[^A-Za-z0-9._-]+', '_', filename)}"
     await _save_upload(file, dest, platform.settings.max_upload_mb)
     return _runner(request).submit(
         "import",

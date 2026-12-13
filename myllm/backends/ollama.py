@@ -257,6 +257,27 @@ class OllamaBackend(Backend):
     async def delete_model(self, model: str) -> None:
         await self._request("DELETE", "/api/delete", json={"model": model})
 
+    async def free_gpu(self) -> list[str]:
+        """Unload the models Ollama holds in GPU memory (they load again on their next request), so that a
+        training job can use it. Returns their names; an unreachable Ollama has nothing to free."""
+        try:
+            response = await self._client.get("/api/ps", timeout=10.0)
+            response.raise_for_status()
+            loaded = response.json().get("models") or []
+        except Exception:  # noqa: BLE001
+            return []
+        freed = []
+        for model in loaded:
+            name = model.get("name") or model.get("model")
+            if not name or not model.get("size_vram"):
+                continue
+            try:  # an empty request with keep_alive 0 unloads the model
+                await self._request("POST", "/api/generate", json={"model": name, "keep_alive": 0}, timeout=60.0)
+                freed.append(name)
+            except BackendError:
+                pass
+        return freed
+
     async def show(self, model: str) -> dict[str, Any]:
         response = await self._request("POST", "/api/show", json={"model": model})
         return response.json()

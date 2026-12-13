@@ -391,3 +391,18 @@ def test_models_run_with_their_own_pytorch_layers(monkeypatch):
     hub_kernels = pytest.importorskip("transformers.integrations.hub_kernels")
     monkeypatch.setenv("USE_HUB_KERNELS", "0")
     assert hub_kernels._kernels_enabled() is False  # the switch transformers itself reads
+
+
+def test_uploaded_file_is_stored_under_a_name_every_os_accepts(client):
+    """A file name like 'my:model v2.gguf' would be refused (or open an alternate data stream) on Windows."""
+    import re
+    from pathlib import Path
+
+    model = make_model(client, "bot")
+    r = client.post(f"/api/models/{model['id']}/import",
+                    files={"file": ("my:model v2.gguf", b"GGUF-uploaded", "application/octet-stream")})
+    assert r.status_code == 202, r.text
+    job = wait_for_job(client, r.json()["id"])
+    assert job["status"] == "succeeded", job
+    assert re.fullmatch(r"[0-9a-f]{32}-my_model_v2\.gguf", Path(job["config"]["upload_path"]).name)
+    assert job["config"]["filename"] == "my:model v2.gguf"
