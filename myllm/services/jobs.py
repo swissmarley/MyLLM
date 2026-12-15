@@ -70,6 +70,15 @@ def ollama_model_name(model_name: str, number: int) -> str:
     return f"myllm-{model_name}:v{number}"
 
 
+def adapter_model_name(model_name: str, number: int) -> str:
+    """The name a LoRA adapter gets on an inference service (vLLM serves it as a model of that name)."""
+    return f"myllm-{model_name}-v{number}"
+
+
+def is_service_target(target: str) -> bool:
+    return target not in ("ollama", "hf")
+
+
 def ollama_chat_profile(arch: str | None, name_hint: str = "") -> dict[str, str]:
     """Ollama renderer/parser for families that Ollama formats with built-in code instead of a template.
 
@@ -312,11 +321,15 @@ class JobRunner:
         job_dir.mkdir(parents=True)
         output_dir = job_dir / "output"
         config_path = job_dir / "config.json"
-        want_gguf = cfg.get("target", "ollama") == "ollama" and self.settings.gguf_enabled
-        config_path.write_text(json.dumps(train_script_config(
+        target = cfg.get("target", "ollama")
+        want_gguf = target == "ollama" and self.settings.gguf_enabled
+        script_config = train_script_config(
             cfg, dataset["path"], str(output_dir), gguf=self.settings.gguf_type if want_gguf else None,
             llama_cpp_dir=str(self.settings.llama_cpp_dir), llama_cpp_ref=self.settings.llama_cpp_ref or None,
-        ), indent=2))
+        )
+        if is_service_target(target):
+            script_config["merge"] = False  # the service runs the base model and serves the adapter on top of it
+        config_path.write_text(json.dumps(script_config, indent=2))
 
         freed = await self._free_gpu_for_training()
         if freed:
@@ -387,8 +400,10 @@ class JobRunner:
         if rc != 0 or done is None:
             raise JobError(last_error or f"Trainer exited with code {rc} - see the job log")
 
-        merged = done.get("merged_dir")
-        if not merged:
+        merged, adapter = done.get("merged_dir"), done.get("adapter_dir")
+        if is_service_target(target) and not adapter:
+            raise JobError("Training finished but produced no LoRA adapter")
+        if not is_service_target(target) and not merged:
             raise JobError("Training finished but produced no merged model")
         metrics["stage"] = "registering"
         self.db.update("jobs", job["id"], {"metrics": metrics, "progress": 0.97})
@@ -397,7 +412,8 @@ class JobRunner:
                   "metrics": done.get("metrics", {})}
         gguf_path = Path(done["gguf_path"]) if done.get("gguf_path") else None
         version, warning = await register_model(
-            self.platform, model, cfg.get("target", "ollama"), model_dir=Path(merged), gguf=gguf_path,
+            self.platform, model, target, model_dir=Path(merged) if merged else None, gguf=gguf_path,
+            adapter_dir=Path(adapter) if adapter else None,
             system_prompt=cfg.get("system_prompt"), params=cfg.get("params"),
             notes=cfg.get("notes") or f"Fine-tuned from {cfg['base_model']} on '{dataset['name']}'",
             source=source, promote=bool(cfg.get("auto_promote")) and not cfg.get("eval_dataset_id"),
@@ -524,9 +540,25 @@ class JobRunner:
         if dest.exists():
             shutil.rmtree(dest)
         dest.mkdir(parents=True)
+        try:
+            result = await self._import_files(job, model, upload, dest, number)
+        except BaseException:
+            shutil.rmtree(dest, ignore_errors=True)  # nothing half-imported is left behind
+            raise
+        if is_service_target(cfg.get("target", "ollama")):
+            shutil.rmtree(dest, ignore_errors=True)  # the adapter was copied to v<N>-adapter: the rest is not needed
+        return result
+
+    async def _import_files(self, job: dict[str, Any], model: dict[str, Any], upload: Path, dest: Path,
+                            number: int) -> dict[str, Any]:
+        cfg = job["config"]
         original_name = Path(cfg.get("filename") or upload.name).name
         target = cfg.get("target", "ollama")
+        adapter = None
         if original_name.lower().endswith(".gguf"):
+            if is_service_target(target):
+                raise JobError(f"'{target}' loads LoRA adapters: upload the archive of a training run (with its "
+                               f"adapter/ folder), or import the .gguf into ollama")
             gguf = dest / original_name
             shutil.move(str(upload), gguf)
             model_dir = None
@@ -536,14 +568,18 @@ class JobRunner:
             upload.unlink(missing_ok=True)
             model_dir = find_model_dir(dest)
             gguf = find_gguf(dest)
-            if model_dir is None and gguf is None:
+            adapter = find_adapter_dir(dest)
+            if is_service_target(target) and adapter is None:
+                raise JobError(f"No LoRA adapter (adapter_config.json + adapter_model.safetensors) in the archive: "
+                               f"'{target}' loads adapters on top of its base model")
+            if not is_service_target(target) and model_dir is None and gguf is None:
                 raise JobError("No model found in the archive (expected a folder with config.json + "
                                "*.safetensors, or a .gguf file)")
-            if model_dir is None:
+            if model_dir is None and not is_service_target(target):
                 target = "ollama"
         self.db.update("jobs", job["id"], {"progress": 0.5})
         meta = {}
-        meta_file = (model_dir or gguf.parent) / "myllm_meta.json"
+        meta_file = (model_dir or (gguf.parent if gguf else adapter)) / "myllm_meta.json"
         if not meta_file.exists() and gguf is not None:
             meta_file = next(iter(sorted(dest.rglob("myllm_meta.json"))), meta_file)
         if meta_file.exists():
@@ -551,10 +587,19 @@ class JobRunner:
                 meta = json.loads(meta_file.read_text(encoding="utf-8"))
             except json.JSONDecodeError:
                 meta = {}
+        if not meta.get("base_model") and adapter is not None:
+            try:  # PEFT records the base model the adapter was trained on
+                base = json.loads((adapter / "adapter_config.json").read_text(encoding="utf-8")).get(
+                    "base_model_name_or_path")
+            except (OSError, json.JSONDecodeError):
+                base = None
+            if base:
+                meta = {**meta, "base_model": base}
         source = {"type": "import", "file": original_name, "base_model": meta.get("base_model"),
                   "metrics": meta.get("metrics")}
         version, warning = await register_model(
-            self.platform, model, target, model_dir=model_dir, gguf=gguf, system_prompt=cfg.get("system_prompt"),
+            self.platform, model, target, model_dir=model_dir, gguf=gguf, adapter_dir=adapter,
+            system_prompt=cfg.get("system_prompt"),
             params=cfg.get("params"), notes=cfg.get("notes") or f"Imported from {original_name}", source=source,
             promote=bool(cfg.get("promote")), number=number,
         )
@@ -589,6 +634,7 @@ async def register_model(
     *,
     model_dir: Path | None = None,
     gguf: Path | None = None,
+    adapter_dir: Path | None = None,
     system_prompt: str | None,
     params: dict[str, Any] | None,
     notes: str,
@@ -597,6 +643,9 @@ async def register_model(
     number: int | None = None,
 ) -> tuple[dict[str, Any], str | None]:
     """Make trained weights servable and register them as a new version.
+
+    For an inference service (vLLM, SGLang) the LoRA adapter is copied next to the model's other versions and
+    loaded into the running server, which serves it on top of the base model it runs.
 
     For Ollama the weights go in as GGUF: recent Ollama releases only import raw safetensors through their MLX
     engine, which most Linux servers do not have. Order of attempts: existing GGUF -> convert the HF folder to
@@ -645,6 +694,17 @@ async def register_model(
         if model_dir is None:
             raise JobError("The 'hf' backend needs a Hugging Face model folder, not a .gguf file")
         backend, ref = "hf", str(model_dir)
+    elif target in platform.services:
+        if adapter_dir is None:
+            raise JobError(f"'{target}' serves LoRA adapters on top of its base model: fine-tune with method "
+                           f"lora or qlora, or deploy to ollama / hf")
+        ref, dest = adapter_model_name(model["name"], number), None
+        try:
+            dest = await deploy_adapter(platform, target, ref, adapter_dir, model["name"], number,
+                                        source.get("base_model"), problems)
+        except BackendError as exc:
+            raise JobError(f"The inference service '{target}' could not load the adapter: {exc}") from exc
+        backend, source = target, {**source, "adapter_dir": str(dest)}
     else:
         raise JobError(f"Unknown deployment target '{target}'")
     version = registry.create_version(
@@ -652,6 +712,37 @@ async def register_model(
         params=params, notes=notes, source=source, number=number, promote=promote,
     )
     return version, "\n".join(problems) or None
+
+
+async def deploy_adapter(platform: Platform, service: str, name: str, adapter_dir: Path, model_name: str,
+                         number: int, base_model: str | None, problems: list[str]) -> Path:
+    """Copy a LoRA adapter to <data>/models/<model>/v<N>-adapter and load it into the service as ``name``."""
+    backend = platform.services[service]
+    dest = platform.settings.models_dir / model_name / f"v{number}-adapter"
+    if Path(adapter_dir).resolve() != dest.resolve():
+        shutil.rmtree(dest, ignore_errors=True)
+        await asyncio.to_thread(shutil.copytree, adapter_dir, dest)
+    try:
+        served = await backend.list_models()
+    except BackendError:
+        served = []
+    names = {str(m.get("id")) for m in served} | {str(m.get("root")) for m in served if m.get("root")}
+    if base_model and served and base_model not in names:
+        problems.append(f"'{service}' runs {', '.join(sorted(str(m['id']) for m in served))}, not {base_model} that "
+                        f"the adapter was trained on: start it with that base model for the adapter to work")
+    try:  # an adapter left under this name (e.g. its version was deleted while the service was down) is stale
+        await backend.unload_lora(name)
+    except BackendError:
+        pass
+    try:
+        await backend.load_lora(name, platform.service_path(service, dest))
+    except BackendError as exc:
+        shutil.rmtree(dest, ignore_errors=True)
+        if "rank" in str(exc).lower():
+            exc = BackendError(f"{exc} - start vLLM with a larger --max-lora-rank (at least the LoRA rank r)",
+                               status=exc.status)
+        raise exc
+    return dest
 
 
 # Ollama errors that say "not now" (memory, a slow load) rather than "never" (a file or format it cannot use)
@@ -726,6 +817,13 @@ def find_model_dir(root: Path) -> Path | None:
         candidates.sort(key=lambda p: (p.name != "merged", len(p.parts)))
         return candidates[0]
     return None
+
+
+def find_adapter_dir(root: Path) -> Path | None:
+    """A PEFT LoRA adapter folder (adapter_config.json + weights), e.g. 'adapter/' in a remote run's archive."""
+    folders = sorted((c.parent for c in root.rglob("adapter_config.json")
+                      if any(c.parent.glob("adapter_model.*"))), key=lambda p: len(p.parts))
+    return folders[0] if folders else None
 
 
 def find_gguf(root: Path) -> Path | None:

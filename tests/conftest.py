@@ -115,9 +115,110 @@ class FakeOllama:
         return httpx.Response(404, json={"error": f"unhandled {request.method} {path}"})
 
 
+class FakeOpenAIServer:
+    """An OpenAI-compatible inference server that behaves like vLLM (any host; tests use http://gpu.test:8000)."""
+
+    def __init__(self, owned_by: str = "vllm"):
+        self.owned_by = owned_by
+        self.models = ["Qwen/Qwen4-35B-A3B"]
+        self.requests: list[dict] = []
+        self.adapters: dict[str, str] = {}  # LoRA adapters loaded at runtime: name -> path
+        self.down = False
+        self.api_key: str | None = None  # set -> requests without this bearer token get a 401
+        self.refuse_lora: str | None = None  # set -> loading an adapter fails with this message (like vLLM's 400)
+
+    @property
+    def chats(self) -> list[dict]:
+        return [r["body"] for r in self.requests if r["path"].endswith("/chat/completions")]
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        if self.down:
+            raise httpx.ConnectError("Connection refused", request=request)
+        path = request.url.path
+        body = json.loads(request.content) if request.content else {}
+        self.requests.append({"url": str(request.url), "path": path, "body": body,
+                              "auth": request.headers.get("authorization")})
+        if self.api_key and request.headers.get("authorization") != f"Bearer {self.api_key}":
+            return httpx.Response(401, json={"error": {"message": "Invalid API key", "type": "AuthenticationError",
+                                                       "code": 401}})
+        if path == "/v1/models":
+            data = [{"id": m, "object": "model", "owned_by": self.owned_by, "max_model_len": 32768} for m in self.models]
+            data += [{"id": n, "object": "model", "owned_by": self.owned_by, "parent": self.models[0], "root": p}
+                     for n, p in self.adapters.items()]
+            return httpx.Response(200, json={"object": "list", "data": data})
+        if path == "/v1/load_lora_adapter":
+            if self.refuse_lora:
+                return httpx.Response(400, json={"error": {"message": self.refuse_lora, "code": 400}})
+            if body["lora_name"] in self.adapters:
+                return httpx.Response(400, json={"error": {"message": f"The lora adapter '{body['lora_name']}' has "
+                                                                      f"already been loaded.", "code": 400}})
+            self.adapters[body["lora_name"]] = body["lora_path"]
+            return httpx.Response(200, text=f"Success: LoRA adapter '{body['lora_name']}' added successfully.")
+        if path == "/v1/unload_lora_adapter":
+            if self.adapters.pop(body["lora_name"], None) is None:
+                return httpx.Response(404, json={"error": {"message": "not found", "code": 404}})
+            return httpx.Response(200, text="Success")
+        if path == "/v1/embeddings":
+            inputs = body["input"] if isinstance(body["input"], list) else [body["input"]]
+            return httpx.Response(200, json={"object": "list", "data": [
+                {"object": "embedding", "index": i, "embedding": [0.5, float(len(t))]} for i, t in enumerate(inputs)]})
+        if path == "/v1/chat/completions":
+            return self._chat(body)
+        return httpx.Response(404, json={"error": {"message": f"unhandled {request.method} {path}", "code": 404}})
+
+    def _chat(self, body: dict) -> httpx.Response:
+        model = body["model"]
+        if model not in self.models and model not in self.adapters:
+            return httpx.Response(404, json={"error": {"message": f"The model `{model}` does not exist.",
+                                                       "type": "NotFoundError", "code": 404}})
+        last = body["messages"][-1]
+        content = last.get("content") or ""
+        if isinstance(content, list):
+            images = sum(1 for p in content if p.get("type") == "image_url")
+            content = " ".join(p["text"] for p in content if p.get("type") == "text") + f" [{images} image(s)]"
+        thinking = (body.get("chat_template_kwargs") or {}).get("enable_thinking", True) and \
+            body.get("reasoning_effort") != "none"
+        reasoning = "thinking about it" if thinking and "Qwen4" in model else ""
+        reply = f"{model} says: {content}"
+        usage = {"prompt_tokens": 11, "completion_tokens": 4, "total_tokens": 15}
+        call = None
+        if body.get("tools") and last["role"] != "tool":
+            call = {"id": "chatcmpl-tool-1", "type": "function",
+                    "function": {"name": body["tools"][0]["function"]["name"], "arguments": '{"city": "Paris"}'}}
+        if not body.get("stream"):
+            message = {"role": "assistant", "content": None if call else reply,
+                       "reasoning_content": reasoning or None, "tool_calls": [call] if call else []}
+            return httpx.Response(200, json={"id": "chatcmpl-1", "object": "chat.completion", "model": model,
+                                             "choices": [{"index": 0, "message": message,
+                                                          "finish_reason": "tool_calls" if call else "stop"}],
+                                             "usage": usage})
+        deltas = [{"role": "assistant", "content": ""}]
+        if reasoning:
+            deltas += [{"reasoning_content": "thinking "}, {"reasoning_content": "about it"}]
+        if call:  # streamed like vLLM: id and name first, then the arguments in pieces
+            deltas += [{"tool_calls": [{"index": 0, "id": call["id"], "type": "function",
+                                        "function": {"name": call["function"]["name"], "arguments": ""}}]},
+                       {"tool_calls": [{"index": 0, "function": {"arguments": '{"city": '}}]},
+                       {"tool_calls": [{"index": 0, "function": {"arguments": '"Paris"}'}}]}]
+        else:
+            half = len(reply) // 2
+            deltas += [{"content": reply[:half]}, {"content": reply[half:]}]
+        chunks = [{"choices": [{"index": 0, "delta": d, "finish_reason": None}]} for d in deltas]
+        chunks.append({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if call else "stop"}]})
+        if (body.get("stream_options") or {}).get("include_usage"):
+            chunks.append({"choices": [], "usage": usage})
+        text = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + ": keep-alive\n\ndata: [DONE]\n\n"
+        return httpx.Response(200, content=text.encode(), headers={"content-type": "text/event-stream"})
+
+
 @pytest.fixture
 def fake_ollama():
     return FakeOllama()
+
+
+@pytest.fixture
+def fake_vllm():
+    return FakeOpenAIServer()
 
 
 @pytest.fixture
@@ -128,8 +229,9 @@ def settings(tmp_path):
 
 
 @pytest.fixture
-def client(settings, fake_ollama):
-    app = create_app(settings, ollama_transport=httpx.MockTransport(fake_ollama.handler))
+def client(settings, fake_ollama, fake_vllm):
+    app = create_app(settings, ollama_transport=httpx.MockTransport(fake_ollama.handler),
+                     service_transport=httpx.MockTransport(fake_vllm.handler))
     with TestClient(app) as c:
         c.headers.update({"Authorization": "Bearer test-admin-token"})
         yield c

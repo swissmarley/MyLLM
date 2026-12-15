@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 import uuid
@@ -49,13 +50,17 @@ class ChatRequest(BaseModel):
     presence_penalty: float | None = None
     frequency_penalty: float | None = None
     repeat_penalty: float | None = None
+    repetition_penalty: float | None = None  # vLLM / SGLang name for repeat_penalty
+    min_p: float | None = None
     num_ctx: int | None = None
-    # Function calling, as in OpenAI's API (served through Ollama)
+    # Function calling, as in OpenAI's API (served through Ollama or an inference service)
     tools: list[dict[str, Any]] | None = None
     tool_choice: str | dict[str, Any] | None = None
     # Reasoning models: OpenAI's reasoning_effort ("none"/"minimal" turn thinking off) or MyLLM's plain `think`.
     reasoning_effort: str | None = None
     think: bool | None = None
+    # Inference services (vLLM, SGLang, llama.cpp): extra chat template variables, e.g. {"reasoning_effort": "low"}
+    chat_template_kwargs: dict[str, Any] | None = None
 
     def thinking(self) -> bool | None:
         if self.think is not None:
@@ -74,9 +79,12 @@ class ChatRequest(BaseModel):
             "seed": self.seed,
             "presence_penalty": self.presence_penalty,
             "frequency_penalty": self.frequency_penalty,
-            "repeat_penalty": self.repeat_penalty,
+            "repeat_penalty": self.repeat_penalty if self.repeat_penalty is not None else self.repetition_penalty,
+            "min_p": self.min_p,
             "num_ctx": self.num_ctx,
             "think": self.thinking(),
+            "reasoning_effort": self.reasoning_effort,
+            "chat_template_kwargs": self.chat_template_kwargs,
         }
 
 
@@ -145,6 +153,13 @@ async def list_models(request: Request, caller: Caller = Depends(require_api_key
             data.append({"id": f"ollama:{m['name']}", "object": "model", "created": created, "owned_by": "ollama"})
     except BackendError:
         pass
+    services = platform.services
+    listed = await asyncio.gather(*(backend.list_models() for backend in services.values()), return_exceptions=True)
+    for name, models in zip(services, listed):
+        if isinstance(models, BaseException):
+            continue  # a service that is down only hides its models
+        for m in models:
+            data.append({"id": f"{name}:{m['id']}", "object": "model", "created": created, "owned_by": name})
     return {"object": "list", "data": data}
 
 

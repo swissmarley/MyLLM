@@ -44,6 +44,7 @@ class Settings:
     image_urls: str = "public"  # "public": download http(s) image URLs from public hosts; "off": data: URLs only
     max_image_mb: int = 20
     free_gpu_for_training: bool = True  # unload Ollama's models from the GPU before a training job that uses it
+    services: list[dict] = field(default_factory=list)  # inference services from MYLLM_SERVICES (see parse_services)
 
     # -- derived paths -------------------------------------------------
     @property
@@ -107,6 +108,7 @@ class Settings:
             image_urls=(_env("IMAGE_URLS", "public") or "public").lower(),
             max_image_mb=int(_env("MAX_IMAGE_MB", "20")),
             free_gpu_for_training=_env_bool("FREE_GPU_FOR_TRAINING", True),
+            services=parse_services(_env("SERVICES", "") or "", os.environ),
         )
         return settings
 
@@ -126,3 +128,25 @@ class Settings:
             except OSError:
                 pass
         return self.admin_token
+
+
+def parse_services(value: str, environ) -> list[dict]:
+    """``MYLLM_SERVICES="gpu=http://gpu-box:8000/v1, cloud:openai=https://api.example.com/v1"`` -> service specs.
+
+    Each entry is ``name=url`` or ``name:kind=url`` (kind: vllm, sglang, llamacpp, lmstudio, tgi, openai, other;
+    default: recognised automatically). A service's API key, if it needs one, goes in
+    ``MYLLM_SERVICE_<NAME>_API_KEY`` (the name upper-cased, '-' written as '_').
+    """
+    specs = []
+    for entry in (value or "").split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        left, sep, url = entry.partition("=")
+        if not sep or not url.strip() or not left.strip():
+            raise ValueError(f"MYLLM_SERVICES: '{entry}' should look like name=http://host:8000/v1")
+        name, _, kind = left.strip().partition(":")
+        key_var = "MYLLM_SERVICE_" + re.sub(r"[^A-Za-z0-9]", "_", name.strip()).upper() + "_API_KEY"
+        specs.append({"name": name.strip().lower(), "kind": kind.strip().lower() or "auto",
+                      "base_url": url.strip(), "api_key": environ.get(key_var, "")})
+    return specs

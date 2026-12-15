@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import shutil
@@ -17,7 +18,9 @@ from pydantic import BaseModel, Field
 from .. import __version__
 from ..backends.base import BackendError
 from ..security import create_api_key, require_admin
-from ..services import bundle, datasets as ds, maintenance, registry, system
+from ..backends.openai_compat import KINDS
+from ..platform import Platform
+from ..services import bundle, datasets as ds, endpoints, maintenance, registry, system
 
 router = APIRouter(prefix="/api", tags=["Management"], dependencies=[Depends(require_admin)])
 
@@ -33,7 +36,7 @@ def _runner(request: Request):
 # ---------------------------------------------------------------------------- schemas
 
 class VersionIn(BaseModel):
-    backend: Literal["ollama", "hf", "echo"] = "ollama"
+    backend: str = "ollama"  # ollama | hf | echo | the name of an inference service
     ref: str
     system_prompt: str = ""
     params: dict[str, Any] = Field(default_factory=dict)
@@ -67,6 +70,21 @@ class PullIn(BaseModel):
     name: str
 
 
+class ServiceIn(BaseModel):
+    name: str
+    base_url: str
+    kind: Literal[KINDS] = "auto"  # type: ignore[valid-type]
+    api_key: str = ""
+    options: dict[str, Any] = Field(default_factory=dict)
+
+
+class ServicePatch(BaseModel):
+    base_url: str | None = None
+    kind: Literal[KINDS] | None = None  # type: ignore[valid-type]
+    api_key: str | None = None  # "" removes the key
+    options: dict[str, Any] | None = None
+
+
 class DatasetTextIn(BaseModel):
     name: str
     kind: Literal["train", "eval"] = "train"
@@ -98,7 +116,7 @@ class TrainIn(BaseModel):
     seed: int = 42
     max_steps: int | None = None
     precision: Literal["auto", "bf16", "fp16", "fp32"] = "auto"
-    target: Literal["ollama", "hf"] = "ollama"
+    target: str = "ollama"  # ollama | hf | an inference service that loads LoRA adapters (vLLM, SGLang)
     system_prompt: str | None = None
     params: dict[str, Any] | None = None
     notes: str = ""
@@ -131,9 +149,11 @@ class InteractionPatch(BaseModel):
 async def status(request: Request, refresh: bool = False):
     platform = _platform(request)
     health = {}
-    for name, backend in platform.backends.items():
-        h = await backend.health()
+    checks = await asyncio.gather(*(backend.health() for backend in platform.backends.values()))
+    for name, h in zip(platform.backends, checks):
         health[name] = {"ok": h.ok, "detail": h.detail}
+        if name in platform.services:
+            health[name]["service"] = True
     db = platform.db
     since = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec="seconds")
     return {
@@ -224,13 +244,14 @@ async def import_model(
     model_id: int,
     request: Request,
     file: UploadFile = File(...),
-    target: Literal["ollama", "hf"] = Form("ollama"),
+    target: str = Form("ollama"),  # ollama | hf | an inference service that loads LoRA adapters
     system_prompt: str | None = Form(None),
     notes: str = Form(""),
     promote: bool = Form(False),
 ):
     platform = _platform(request)
     registry.get_model(platform.db, model_id)
+    await _check_target(platform, target)
     filename = Path(file.filename or "upload.bin").name
     if not filename.lower().endswith((".gguf", ".zip", ".tar.gz", ".tgz", ".tar")):
         raise HTTPException(400, "Upload a .gguf file or a .zip/.tar.gz archive (e.g. myllm-artifacts.tar.gz)")
@@ -265,6 +286,14 @@ async def delete_version(version_id: int, request: Request, delete_files: bool =
         models_dir = str(platform.settings.models_dir)
         if not still_used and version["backend"] == "hf" and version["ref"].startswith(models_dir):
             shutil.rmtree(version["ref"], ignore_errors=True)
+        adapter = (version.get("source") or {}).get("adapter_dir")
+        if not still_used and adapter and version["backend"] in platform.services:
+            try:
+                await platform.services[version["backend"]].unload_lora(version["ref"])
+            except BackendError:
+                pass  # not loaded (e.g. the service restarted) or the service is down: nothing to unload
+            if adapter.startswith(models_dir):
+                shutil.rmtree(adapter, ignore_errors=True)
     return Response(status_code=204)
 
 
@@ -293,6 +322,69 @@ async def ollama_pull(body: PullIn, request: Request):
 async def ollama_delete(name: str, request: Request):
     await _platform(request).ollama.delete_model(name)
     return Response(status_code=204)
+
+
+# ---------------------------------------------------------------------------- inference services
+
+async def _service_view(platform, row: dict[str, Any], check: bool) -> dict[str, Any]:
+    out = endpoints.view(row)
+    out["versions"] = endpoints.users(platform.db, row["name"])
+    backend = platform.services.get(row["name"])
+    if check and backend is not None:
+        health = await backend.health()
+        out.update(ok=health.ok, detail=health.detail, models=health.extra.get("models", []))
+    if backend is not None:
+        out["detected_kind"] = backend.kind
+        out["api_base"] = backend.base_url
+        out["supports_lora"] = backend.supports_lora
+    return out
+
+
+@router.get("/services")
+async def list_services(request: Request, check: bool = True):
+    """Inference services (vLLM, SGLang, llama.cpp server, LM Studio, TGI, cloud APIs) and, with check, whether
+    they answer and which models they serve. Their models are addressed as '<service>:<model id>'."""
+    platform = _platform(request)
+    rows = endpoints.list_services(platform.db)
+    return list(await asyncio.gather(*(_service_view(platform, row, check) for row in rows)))
+
+
+@router.post("/services", status_code=201)
+async def create_service(body: ServiceIn, request: Request):
+    platform = _platform(request)
+    row = endpoints.create_service(platform.db, name=body.name, base_url=body.base_url, kind=body.kind,
+                                   api_key=body.api_key, options=body.options)
+    platform.add_service(row)
+    return await _service_view(platform, row, True)
+
+
+@router.get("/services/{service_id}")
+async def get_service(service_id: int, request: Request, check: bool = True):
+    platform = _platform(request)
+    return await _service_view(platform, endpoints.get_service(platform.db, service_id), check)
+
+
+@router.patch("/services/{service_id}")
+async def patch_service(service_id: int, body: ServicePatch, request: Request):
+    platform = _platform(request)
+    row = endpoints.update_service(platform.db, service_id, **body.model_dump())
+    platform.add_service(row)
+    return await _service_view(platform, row, True)
+
+
+@router.delete("/services/{service_id}", status_code=204)
+async def delete_service(service_id: int, request: Request, force: bool = False):
+    platform = _platform(request)
+    row = endpoints.delete_service(platform.db, service_id, force=force)
+    await platform.remove_service(row["name"])
+    return Response(status_code=204)
+
+
+@router.get("/services/{service_id}/models")
+async def service_models(service_id: int, request: Request):
+    platform = _platform(request)
+    row = endpoints.get_service(platform.db, service_id)
+    return await platform.service(row["name"]).list_models()
 
 
 # ---------------------------------------------------------------------------- datasets
@@ -376,6 +468,27 @@ def _validate_train(body: TrainIn, request: Request) -> tuple[dict, dict]:
     return model, dataset
 
 
+async def _check_target(platform: Platform, target: str, method: str = "lora") -> None:
+    """Weights deploy to Ollama, transformers, or as a LoRA adapter to a vLLM / SGLang service."""
+    if target in ("ollama", "hf"):
+        return
+    backend = platform.services.get(target)
+    if backend is None:
+        raise registry.Invalid(f"Unknown deployment target '{target}': ollama, hf or the name of an inference "
+                               f"service that loads LoRA adapters (vLLM, SGLang)")
+    if method == "full":
+        raise registry.Invalid("A full fine-tune makes a whole new model: deploy it to ollama or hf. Inference "
+                               "services get LoRA / QLoRA adapters.")
+    if not backend.supports_lora:  # kind 'auto': ask the server what it is
+        health = await backend.health()
+        if not health.ok:
+            raise registry.Invalid(f"Cannot check that '{target}' loads LoRA adapters: {health.detail}. Start it, "
+                                   f"or set its kind to vllm or sglang.")
+    if not backend.supports_lora:
+        raise registry.Invalid(f"'{target}' ({backend.label}) cannot load LoRA adapters at runtime: that needs "
+                               f"vLLM (--enable-lora) or SGLang. Deploy to ollama or hf instead.")
+
+
 @router.get("/jobs")
 async def list_jobs(request: Request, type: str | None = None, model_id: int | None = None,
                     limit: int = Query(100, ge=1, le=1000)):
@@ -398,6 +511,7 @@ async def list_jobs(request: Request, type: str | None = None, model_id: int | N
 @router.post("/jobs/train", status_code=201)
 async def create_train_job(body: TrainIn, request: Request):
     _validate_train(body, request)
+    await _check_target(_platform(request), body.target, body.method)
     env = await system.training_environment(_platform(request).settings.python_executable)
     if not env.get("can_train"):
         raise registry.Invalid(

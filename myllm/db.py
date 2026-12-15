@@ -93,13 +93,25 @@ CREATE TABLE IF NOT EXISTS usage (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS services (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL DEFAULT 'auto',
+    base_url TEXT NOT NULL,
+    api_key TEXT NOT NULL DEFAULT '',
+    options TEXT NOT NULL DEFAULT '{}',
+    origin TEXT NOT NULL DEFAULT 'api',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_versions_model ON versions(model_id);
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
 CREATE INDEX IF NOT EXISTS idx_interactions_model ON interactions(model);
 CREATE INDEX IF NOT EXISTS idx_usage_created ON usage(created_at);
 """
 
-JSON_COLUMNS = {"params", "source", "stats", "config", "metrics", "result", "messages"}
+JSON_COLUMNS = {"params", "source", "stats", "config", "metrics", "result", "messages", "options"}
 
 
 def now() -> str:

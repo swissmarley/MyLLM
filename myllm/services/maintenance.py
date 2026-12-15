@@ -58,6 +58,14 @@ def repair_paths(platform: Platform) -> int:
             if new is not None:
                 db.update("versions", row["id"], {"ref": str(new)})
                 fixed += 1
+    for row in db.all("SELECT id, source FROM versions"):
+        source = row["source"] if isinstance(row["source"], dict) else {}
+        adapter = source.get("adapter_dir")  # LoRA adapters served by an inference service
+        if adapter and not Path(adapter).exists():
+            new = relocate(adapter, data_dir)
+            if new is not None:
+                db.update("versions", row["id"], {"source": {**source, "adapter_dir": str(new)}})
+                fixed += 1
     if fixed:
         log.info("Repaired %d stored path(s) after the data folder moved", fixed)
     return fixed

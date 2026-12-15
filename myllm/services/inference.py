@@ -38,7 +38,8 @@ def validate_tools(tools: list[Any] | None) -> list[dict[str, Any]] | None:
 
 def apply_tool_choice(tools: list[dict[str, Any]] | None, choice: Any) -> list[dict[str, Any]] | None:
     """OpenAI's tool_choice on top of Ollama, which has no such switch: "none" hides the tools, a named
-    function leaves only that one. "auto" and "required" let the model decide (Ollama cannot force a call)."""
+    function leaves only that one. "auto" and "required" let the model decide (Ollama cannot force a call;
+    inference services get "required" and named choices as they are, see prepare)."""
     if not tools or choice == "none":
         return None
     if isinstance(choice, dict):
@@ -64,8 +65,8 @@ async def load_images(platform: Platform, prepared: Prepared) -> None:
     if not any(m.get("image_urls") for m in prepared.messages):
         return
     if not platform.backend(prepared.resolved.backend).supports_images:
-        raise Invalid(f"Images need a vision model served by Ollama; '{prepared.resolved.spec}' runs on the "
-                      f"'{prepared.resolved.backend}' backend.")
+        raise Invalid(f"Images need a vision model served by Ollama or an inference service; "
+                      f"'{prepared.resolved.spec}' runs on the '{prepared.resolved.backend}' backend.")
     settings = platform.settings
     await image_inputs.load_images(prepared.messages, settings.max_image_mb * 1024**2, settings.image_urls)
 
@@ -91,11 +92,13 @@ def prepare(
     backend = platform.backend(resolved.backend)  # fail early if the backend is disabled
     tools = apply_tool_choice(validate_tools(tools), tool_choice)
     if tools and not backend.supports_tools:
-        raise Invalid(f"Tool calling needs a model served by Ollama; '{spec}' runs on the "
+        raise Invalid(f"Tool calling needs a model served by Ollama or an inference service; '{spec}' runs on the "
                       f"'{resolved.backend}' backend.")
     user_messages = normalize_messages(messages)
     full_messages = apply_system_prompt(user_messages, resolved.system_prompt)
     params = {**resolved.params, **{k: v for k, v in (request_params or {}).items() if v is not None}}
+    if tools and (tool_choice == "required" or isinstance(tool_choice, dict)):
+        params["tool_choice"] = tool_choice  # inference services can force a call (Ollama cannot: apply_tool_choice)
     interaction_id = None
     if capture or (resolved.model and resolved.model.get("capture")):
         interaction_id = platform.db.insert(

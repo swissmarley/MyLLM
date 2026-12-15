@@ -25,12 +25,12 @@ WEB_DIR = Path(__file__).resolve().parent / "web"
 log = logging.getLogger("myllm")
 
 
-def create_app(settings: Settings | None = None, ollama_transport=None) -> FastAPI:
+def create_app(settings: Settings | None = None, ollama_transport=None, service_transport=None) -> FastAPI:
     settings = settings or Settings.from_env()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        platform = Platform.create(settings, ollama_transport=ollama_transport)
+        platform = Platform.create(settings, ollama_transport=ollama_transport, service_transport=service_transport)
         runner = JobRunner(platform)
         app.state.platform = platform
         app.state.settings = settings

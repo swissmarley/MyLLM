@@ -243,6 +243,29 @@ def test_finetune_hf_target_with_eval_and_autopromote(client, tiny_model):
 
 @pytest.mark.slow
 @needs_torch
+def test_finetune_deploys_lora_to_vllm(client, fake_vllm, tiny_model, settings):
+    """A LoRA fine-tune goes to a vLLM service as an adapter, without merging, and is served on top of its base."""
+    assert client.post("/api/services", json={"name": "gpu", "base_url": "http://gpu.test:8000"}).status_code == 201
+    model = make_model(client, "bot")
+    ds_id = upload(client, "chat", "train", TRAIN_ROWS)
+    r = client.post("/api/jobs/train", json=_train_body(model["id"], ds_id, tiny_model, target="gpu"))
+    assert r.status_code == 201, r.text
+    job = wait_for_job(client, r.json()["id"], timeout=300)
+    assert job["status"] == "succeeded", (job, client.get(f"/api/jobs/{job['id']}/logs").text)
+    assert (job["result"]["backend"], job["result"]["ref"]) == ("gpu", "myllm-bot-v2")
+    # the fake server runs Qwen 4, not the tiny model the adapter was trained on
+    assert "runs Qwen/Qwen4-35B-A3B, not" in job["result"]["warning"]
+    adapter = settings.models_dir / "bot" / "v2-adapter"
+    assert fake_vllm.adapters == {"myllm-bot-v2": str(adapter)}
+    assert (adapter / "adapter_config.json").exists() and (adapter / "adapter_model.safetensors").exists()
+    assert json.loads((adapter / "adapter_config.json").read_text())["r"] == 4
+    assert not (settings.jobs_dir / str(job["id"]) / "output" / "merged").exists()  # no merge for a service
+    r = client.post("/v1/chat/completions", json={"model": "bot@2", "messages": [{"role": "user", "content": "hi"}]})
+    assert r.status_code == 200 and r.json()["choices"][0]["message"]["content"] == "myllm-bot-v2 says: hi"
+
+
+@pytest.mark.slow
+@needs_torch
 def test_cancel_training(client, tiny_model):
     model = make_model(client, "bot")
     ds_id = upload(client, "chat", "train", TRAIN_ROWS)

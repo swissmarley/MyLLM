@@ -19,7 +19,10 @@ PARAM_KEYS = (
     "frequency_penalty",
     "repeat_penalty",
     "num_ctx",
+    "min_p",
     "think",  # reasoning models (Qwen3.x, Gemma 4, ...): True / False; None = the model's default
+    "reasoning_effort",  # finer control where the model has levels (Qwen 4: "off", "low", "high", "xhigh")
+    "chat_template_kwargs",  # inference services (vLLM, SGLang, llama.cpp): extra variables for the chat template
 )
 
 
@@ -124,7 +127,7 @@ def normalize_tool_calls(calls: Any) -> list[dict[str, Any]]:
 
 
 def normalize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Backend-neutral messages: {role, content} plus, when present, tool_calls / tool_call_id / name."""
+    """Backend-neutral messages: {role, content} plus, when present, tool_calls / tool_call_id / name / reasoning."""
     out = []
     for m in messages:
         role = m.get("role", "user")
@@ -134,6 +137,9 @@ def normalize_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         images = message_images(m)
         if images:
             msg["image_urls"] = images  # turned into base64 by services.images before reaching a backend
+        reasoning = m.get("reasoning_content") or m.get("reasoning")
+        if role == "assistant" and isinstance(reasoning, str) and reasoning:
+            msg["reasoning"] = reasoning  # earlier thinking, which some chat templates keep (Qwen 4)
         if m.get("tool_calls"):
             msg["tool_calls"] = normalize_tool_calls(m["tool_calls"])
         if role == "tool":

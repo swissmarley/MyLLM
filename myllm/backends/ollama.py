@@ -23,6 +23,7 @@ _OPTION_MAP = {
     "frequency_penalty": "frequency_penalty",
     "repeat_penalty": "repeat_penalty",
     "num_ctx": "num_ctx",
+    "min_p": "min_p",
 }
 
 _CHUNK = 4 * 1024 * 1024
@@ -120,8 +121,11 @@ class OllamaBackend(Backend):
             "options": to_options(params),
             "keep_alive": self.keep_alive,
         }
-        if params.get("think") is not None:
-            body["think"] = bool(params["think"])
+        think = params.get("think")
+        if think is None and params.get("reasoning_effort"):
+            think = str(params["reasoning_effort"]).lower() not in ("none", "minimal", "off")
+        if think is not None:
+            body["think"] = bool(think)
         if tools:
             body["tools"] = tools
         return body

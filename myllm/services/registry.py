@@ -6,6 +6,7 @@ Addressing scheme used by the API (``model`` field):
   ``assistant@latest``     -> newest version
   ``assistant@3`` / ``@v3`` -> version 3
   ``ollama:llama3.2``      -> a raw backend model, no customisation (also ``hf:<path>``, ``echo:x``)
+  ``gpu:Qwen/Qwen4-35B-A3B`` -> a model of the inference service named "gpu" (vLLM, SGLang, ...; see endpoints.py)
 """
 
 from __future__ import annotations
@@ -47,6 +48,17 @@ class Resolved:
         if self.model and self.version:
             return f"{self.model['name']}@v{self.version['number']}"
         return self.spec
+
+
+def is_service(db: Database, name: str) -> bool:
+    """Whether ``name`` is a registered inference service (each one is a backend of its own)."""
+    return bool(name) and db.one("SELECT id FROM services WHERE name = ?", [name]) is not None
+
+
+def check_backend(db: Database, backend: str) -> str:
+    if backend not in RAW_BACKENDS and not is_service(db, backend):
+        raise Invalid(f"Unknown backend '{backend}': use ollama, hf, echo or the name of an inference service")
+    return backend
 
 
 def clean_params(params: dict[str, Any] | None) -> dict[str, Any]:
@@ -146,8 +158,7 @@ def create_version(
     promote: bool = False,
 ) -> dict[str, Any]:
     model = get_model(db, model_id)
-    if backend not in RAW_BACKENDS:
-        raise Invalid(f"Unknown backend '{backend}'")
+    check_backend(db, backend)
     if not ref.strip():
         raise Invalid("Backend model reference (ref) is required")
     version_id = db.insert(
@@ -175,6 +186,8 @@ def update_version(db: Database, version_id: int, **fields: Any) -> dict[str, An
     for key in ("system_prompt", "notes", "ref", "backend"):
         if fields.get(key) is not None:
             values[key] = fields[key]
+    if "backend" in values:
+        check_backend(db, values["backend"])
     if fields.get("params") is not None:
         values["params"] = clean_params(fields["params"])
     db.update("versions", version_id, values)
@@ -206,11 +219,14 @@ def resolve(db: Database, spec: str) -> Resolved:
     if not spec:
         raise Invalid("'model' is required")
     prefix, sep, rest = spec.partition(":")
-    if sep and prefix in RAW_BACKENDS and rest:
+    if sep and rest and (prefix in RAW_BACKENDS or is_service(db, prefix)):
         return Resolved(spec=spec, backend=prefix, ref=rest)
 
     name, _, selector = spec.partition("@")
     row = db.one("SELECT * FROM models WHERE name = ?", [name.lower()])
+    if not row and sep and rest:
+        raise NotFound(f"Unknown backend '{prefix}' in '{spec}': use ollama:, hf:, echo: or the name of an "
+                       f"inference service, e.g. 'gpu:Qwen/Qwen4-35B-A3B'")
     if not row:
         raise NotFound(
             f"Model '{name}' not found. Create it in the dashboard, or address a raw backend model "

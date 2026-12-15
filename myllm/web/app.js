@@ -162,14 +162,39 @@ function uploadWithProgress(url, form, onProgress) {
 }
 
 async function modelCatalog() {
-  const [models, ollama] = await Promise.all([
+  const [models, ollama, services] = await Promise.all([
     api("/api/models?include_versions=true"),
     api("/api/backends/ollama/models").catch(() => []),
+    api("/api/services").catch(() => []),
   ]);
-  return { models, ollama };
+  return { models, ollama, services };
 }
 
-function specOptions({ models, ollama }, { selected = "", includeRaw = true, versions = true } = {}) {
+// backends a version can use: the built-in ones, then each inference service (vLLM, SGLang, ...)
+const BUILTIN_BACKENDS = [["ollama", "ollama"], ["hf", "hf (transformers)"], ["echo", "echo (test)"]];
+function backendOptions(services, selected = "ollama") {
+  const all = [...BUILTIN_BACKENDS, ...services.map((s) => [s.name, `${s.name} (${s.detected_kind || s.kind} service)`])];
+  return all.map(([value, label]) => `<option value="${esc(value)}" ${value === selected ? "selected" : ""}>${esc(label)}</option>`).join("");
+}
+// model names to suggest for a backend: Ollama's installed models, or what a service serves
+function refSuggestions(backend, ollama, services) {
+  if (backend === "ollama") return ollama.map((o) => o.name);
+  if (backend === "hf") return HF_SUGGESTIONS;
+  return services.find((s) => s.name === backend)?.models || [];
+}
+// inference services that take a fine-tune as a LoRA adapter, loaded at runtime (vLLM, SGLang)
+const loraTargets = (services) => services.filter((s) => s.supports_lora).map((s) =>
+  `<option value="${esc(s.name)}">${esc(s.name)} (LoRA adapter on ${esc(s.detected_kind)})</option>`).join("");
+function wireRefList(form, ollama, services) {
+  const fill = () => {
+    const list = form.querySelector("datalist");
+    if (list) list.innerHTML = refSuggestions(form.backend.value, ollama, services).map((i) => `<option value="${esc(i)}">`).join("");
+  };
+  form.backend.addEventListener("change", fill);
+  fill();
+}
+
+function specOptions({ models, ollama, services = [] }, { selected = "", includeRaw = true, versions = true } = {}) {
   let html = "";
   if (models.length) {
     html += `<optgroup label="Your models">`;
@@ -189,6 +214,15 @@ function specOptions({ models, ollama }, { selected = "", includeRaw = true, ver
     html += `<optgroup label="Ollama base models">`;
     for (const o of ollama) {
       const spec = `ollama:${o.name}`;
+      html += `<option value="${esc(spec)}" ${selected === spec ? "selected" : ""}>${esc(spec)}</option>`;
+    }
+    html += `</optgroup>`;
+  }
+  for (const s of includeRaw ? services : []) {
+    if (!s.models?.length) continue;
+    html += `<optgroup label="${esc(s.name)} · ${esc(s.detected_kind || s.kind)} service">`;
+    for (const id of s.models) {
+      const spec = `${s.name}:${id}`;
       html += `<option value="${esc(spec)}" ${selected === spec ? "selected" : ""}>${esc(spec)}</option>`;
     }
     html += `</optgroup>`;
@@ -513,7 +547,8 @@ async function sendChat() {
 routes.models = async (param) => {
   if (param) return modelDetail(Number(param));
   const live = pageGuard();
-  const [models, ollama] = await Promise.all([api("/api/models"), api("/api/backends/ollama/models").catch(() => [])]);
+  const [models, ollama, services] = await Promise.all([api("/api/models"), api("/api/backends/ollama/models").catch(() => []),
+    api("/api/services").catch(() => [])]);
   live();
   view().innerHTML = `
     ${pageHead("Models", "Your models. Each has numbered versions; the <b>prod</b> version answers requests that use just the name.")}
@@ -530,9 +565,9 @@ routes.models = async (param) => {
       <h2>Create a model</h2>
       <form id="new-model" class="form-grid">
         <div><label>Name <span class="hint">(used in API calls)</span></label><input name="name" placeholder="my-assistant" required pattern="[a-z0-9][a-z0-9._\\-]*"></div>
-        <div><label>Backend</label><select name="backend"><option value="ollama">ollama</option><option value="hf">hf (transformers)</option><option value="echo">echo (test)</option></select></div>
-        <div><label>Base model</label><input name="ref" list="ollama-list" placeholder="${esc(ollama[0]?.name || "qwen2.5:3b")}" required>
-          ${datalist("ollama-list", ollama.map((o) => o.name))}</div>
+        <div><label>Backend</label><select name="backend">${backendOptions(services)}</select></div>
+        <div><label>Base model</label><input name="ref" list="ref-list" placeholder="${esc(ollama[0]?.name || "qwen2.5:3b")}" required>
+          ${datalist("ref-list", ollama.map((o) => o.name))}</div>
         <div><label>Temperature</label><input name="temperature" type="number" step="0.1" min="0" max="2" placeholder="0.7"></div>
         <div class="wide"><label>Description</label><input name="description" placeholder="What is this model for?"></div>
         <div class="wide"><label>System prompt <span class="hint">(personality, rules, knowledge)</span></label>
@@ -542,6 +577,7 @@ routes.models = async (param) => {
           ${ollama.length ? "" : `<span class="muted small">Tip: download a base model first in <a href="#/base-models">Base models</a>.</span>`}</div>
       </form>
     </div>`;
+  wireRefList($("#new-model"), ollama, services);
   $("#new-model").onsubmit = async (e) => {
     e.preventDefault();
     const f = formData(e.target);
@@ -556,7 +592,8 @@ routes.models = async (param) => {
 
 async function modelDetail(id) {
   const live = pageGuard();
-  const [model, jobs] = await Promise.all([api(`/api/models/${id}`), api(`/api/jobs?model_id=${id}&limit=20`)]);
+  const [model, jobs, services, ollama] = await Promise.all([api(`/api/models/${id}`), api(`/api/jobs?model_id=${id}&limit=20`),
+    api("/api/services").catch(() => []), api("/api/backends/ollama/models").catch(() => [])]);
   live();
   const prod = model.versions.find((v) => v.id === model.prod_version_id) || model.versions[0];
   const origin = location.origin;
@@ -599,12 +636,12 @@ async function modelDetail(id) {
         <p class="muted small">Change the base model, system prompt or parameters. Promote it when it's better.</p>
         <form id="new-version" class="stack">
           <div class="grid cols-2">
-            <div><label>Backend</label><select name="backend">${["ollama", "hf", "echo"].map((b) =>
-              `<option ${prod?.backend === b ? "selected" : ""}>${b}</option>`).join("")}</select></div>
-            <div><label>Base / model ref</label><input name="ref" value="${esc(prod?.ref || "")}" required></div>
+            <div><label>Backend</label><select name="backend">${backendOptions(services, prod?.backend || "ollama")}</select></div>
+            <div><label>Base / model ref</label><input name="ref" list="version-ref-list" value="${esc(prod?.ref || "")}" required>
+              ${datalist("version-ref-list", [])}</div>
           </div>
           <div><label>System prompt</label><textarea name="system_prompt" rows="4">${esc(prod?.system_prompt || "")}</textarea></div>
-          <div><label>Parameters <span class="hint">JSON: temperature, top_p, top_k, max_tokens, stop, seed, repeat_penalty, num_ctx</span></label>
+          <div><label>Parameters <span class="hint">JSON: temperature, top_p, top_k, min_p, max_tokens, stop, seed, repeat_penalty, num_ctx, think, reasoning_effort, chat_template_kwargs</span></label>
             <input name="params" value="${esc(JSON.stringify(prod?.params || {}))}"></div>
           <div><label>Notes</label><input name="notes" placeholder="What changed?"></div>
           <label class="check"><input type="checkbox" name="promote"> Promote to production immediately</label>
@@ -619,7 +656,8 @@ async function modelDetail(id) {
           <form id="import-form" class="stack">
             <input type="file" name="file" accept=".gguf,.zip,.tar,.gz,.tgz" required>
             <div class="grid cols-2">
-              <div><label>Serve with</label><select name="target"><option value="ollama">ollama (recommended)</option><option value="hf">hf (transformers)</option></select></div>
+              <div><label>Serve with</label><select name="target"><option value="ollama">ollama (recommended)</option><option value="hf">hf (transformers)</option>
+                ${loraTargets(services)}</select></div>
               <div><label>Notes</label><input name="notes"></div>
             </div>
             <label class="check"><input type="checkbox" name="promote"> Promote to production</label>
@@ -679,6 +717,7 @@ async function modelDetail(id) {
       if (ok) route();
     };
   });
+  wireRefList($("#new-version"), ollama, services);
   $("#new-version").onsubmit = async (e) => {
     e.preventDefault();
     const f = formData(e.target);
@@ -788,6 +827,82 @@ routes["base-models"] = async () => {
   $$("[data-rm]").forEach((b) => b.onclick = async () => {
     if (!confirm(`Remove ${b.dataset.rm} from Ollama?`)) return;
     await guard(() => api(`/api/backends/ollama/models/${encodeURIComponent(b.dataset.rm)}`, { method: "DELETE" }), "Removed");
+    route();
+  });
+};
+
+// ------------------------------------------------------------------ inference services
+const SERVICE_KINDS = [["auto", "recognise automatically"], ["vllm", "vLLM"], ["sglang", "SGLang"], ["llamacpp", "llama.cpp server"],
+  ["lmstudio", "LM Studio"], ["tgi", "Hugging Face TGI"], ["openai", "OpenAI-compatible cloud API"], ["other", "other"]];
+const SERVICE_HELP = `<details style="margin-top:12px"><summary>How to start a server for MyLLM</summary><pre># vLLM (Linux + NVIDIA/AMD GPU) - then URL http://&lt;host&gt;:8000/v1
+vllm serve Qwen/Qwen2.5-7B-Instruct --port 8000 --enable-auto-tool-choice --tool-call-parser hermes
+#   reasoning models: add --reasoning-parser &lt;family&gt; (e.g. qwen3) so the thinking comes back separately
+#   to deploy MyLLM fine-tunes as LoRA adapters: add --enable-lora --max-lora-rank 64
+#   and set VLLM_ALLOW_RUNTIME_LORA_UPDATING=True in vLLM's environment
+
+# SGLang - URL http://&lt;host&gt;:30000/v1
+python -m sglang.launch_server --model-path Qwen/Qwen2.5-7B-Instruct --port 30000
+#   LoRA adapters: add --enable-lora --max-lora-rank 64 --lora-target-modules all
+
+# llama.cpp (any OS, GGUF files) - URL http://&lt;host&gt;:8080/v1
+llama-server -m model.gguf --jinja --port 8080
+
+# LM Studio: start its local server - URL http://localhost:1234/v1</pre>
+<p class="muted small">A service on another machine must be reachable from MyLLM's server. Use an API key
+(vLLM: <code>--api-key</code>) when it is on a network others can reach.</p></details>`;
+
+routes.services = async () => {
+  const live = pageGuard();
+  const services = await api("/api/services");
+  live();
+  view().innerHTML = `
+    ${pageHead("Inference services", `OpenAI-compatible servers whose models MyLLM serves next to Ollama's: vLLM, SGLang, llama.cpp server,
+      LM Studio, TGI or a cloud API. Call their models as <code>&lt;service&gt;:&lt;model&gt;</code>, or make them versions of your models.`)}
+    <div class="card">
+      ${services.length ? `<div class="table-wrap"><table>
+        <tr><th>Service</th><th>Server</th><th>Models</th><th class="num">Versions</th><th></th></tr>
+        ${services.map((s) => `<tr>
+          <td><span class="dot ${s.ok ? "ok" : "bad"}"></span><b>${esc(s.name)}</b> ${badge(s.detected_kind || s.kind, "")}
+            ${s.origin === "env" ? badge("MYLLM_SERVICES", "") : ""}
+            ${s.has_api_key ? `<div class="small muted">API key ${esc(s.api_key)}</div>` : ""}</td>
+          <td class="small"><code>${esc(s.api_base || s.base_url)}</code>
+            ${s.ok ? "" : `<div class="error small">${esc(s.detail || "")}</div>`}</td>
+          <td class="small">${(s.models || []).map((m) =>
+            `<div><a href="#/playground?model=${encodeURIComponent(s.name + ":" + m)}">${esc(m)}</a></div>`).join("") || '<span class="muted">–</span>'}</td>
+          <td class="num">${s.versions}</td>
+          <td><div class="row end">${s.origin === "env" ? "" :
+            `<button class="btn small danger" data-rm="${s.id}" data-name="${esc(s.name)}" data-versions="${s.versions}">Remove</button>`}</div></td>
+        </tr>`).join("")}</table></div>` : empty("No inference services yet - add one below.")}
+    </div>
+    <div class="card">
+      <h2>Add a service</h2>
+      <form id="new-service" class="form-grid">
+        <div><label>Name <span class="hint">(prefix in API calls)</span></label><input name="name" placeholder="gpu" required pattern="[a-z][a-z0-9_\\-]*"></div>
+        <div><label>Kind</label><select name="kind">${SERVICE_KINDS.map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join("")}</select></div>
+        <div class="wide"><label>URL</label><input name="base_url" placeholder="http://gpu-box:8000/v1" required></div>
+        <div><label>API key <span class="hint">(if the server needs one)</span></label><input name="api_key" type="password" autocomplete="off"></div>
+        <div><label>Options <span class="hint">(JSON, optional)</span></label>
+          <input name="options" placeholder='{"extra_body": {"chat_template_kwargs": {"reasoning_effort": "low"}}}'></div>
+        <div class="wide row"><button class="btn primary">Add service</button></div>
+      </form>
+      ${SERVICE_HELP}
+    </div>`;
+  $("#new-service").onsubmit = async (e) => {
+    e.preventDefault();
+    const f = formData(e.target);
+    const created = await guard(async () => api("/api/services", { body: {
+      name: f.name, kind: f.kind, base_url: f.base_url, api_key: f.api_key || "",
+      options: f.options ? parseJSONField(f.options, "Options") : {} } }), "Service added");
+    if (created) {
+      if (!created.ok) toast(`Added, but it does not answer yet: ${created.detail}`, true);
+      route();
+    }
+  };
+  $$("[data-rm]").forEach((b) => b.onclick = async () => {
+    const n = Number(b.dataset.versions);
+    if (!confirm(n ? `${n} version(s) are served by ${b.dataset.name}: they stop working. Remove the service anyway?`
+      : `Remove the service ${b.dataset.name}?`)) return;
+    await guard(() => api(`/api/services/${b.dataset.rm}?force=${n ? "true" : "false"}`, { method: "DELETE" }), "Removed");
     route();
   });
 };
@@ -940,7 +1055,8 @@ routes.training = async (_param, params) => {
           <div><label>Method</label><select name="method"><option value="lora">LoRA (recommended)</option><option value="qlora">QLoRA 4-bit (NVIDIA, low VRAM)</option><option value="full">Full fine-tune (lots of VRAM)</option></select></div>
           <div><label>Epochs</label><input name="epochs" type="number" step="0.5" min="0.5" value="3"></div>
           <div><label>Learning rate</label><input name="learning_rate" type="number" step="any" value="0.0002"></div>
-          <div><label>Deploy to</label><select name="target"><option value="ollama">ollama</option><option value="hf">hf (transformers)</option></select></div>
+          <div><label>Deploy to</label><select name="target"><option value="ollama">ollama</option><option value="hf">hf (transformers)</option>
+            ${loraTargets(catalog.services)}</select></div>
         </div>
         <details><summary>Advanced</summary><div class="form-grid">
           <div><label>Batch size</label><input name="batch_size" type="number" min="1" value="4"></div>

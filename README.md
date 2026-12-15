@@ -15,7 +15,7 @@ so every app, SDK and tool that works with OpenAI works with your models.
 | | |
 |---|---|
 | **Develop** | Create models on top of open-weight bases (Qwen, Llama, Gemma, Mistral, Phi…) with a system prompt and parameters. Every change is a numbered **version**; one version is **prod**. |
-| **Serve** | OpenAI-compatible `/v1/chat/completions` (streaming, tool calling, images, reasoning), `/v1/completions`, `/v1/embeddings`, `/v1/models`, API keys, usage tracking. |
+| **Serve** | OpenAI-compatible `/v1/chat/completions` (streaming, tool calling, images, reasoning), `/v1/completions`, `/v1/embeddings`, `/v1/models`, API keys, usage tracking. Models run in Ollama, transformers, or an **inference server** such as vLLM, SGLang or llama.cpp. |
 | **Train** | LoRA / QLoRA / full fine-tuning on your data, run on this server or – with one click – as a **remote bundle** for a free or rented GPU. Results are imported back as a new version. |
 | **Evaluate** | Run evaluation sets against several versions side by side: reference scores (exact / contains / token-F1), rule checks (contains / regex / length) and an optional **LLM judge**. |
 | **Iterate** | Chats from the playground (and, if you enable it, from the API) are saved; rate them 👍/👎 or write the ideal answer, turn them into a dataset, fine-tune, evaluate, and **auto-promote** the new version only if it beats production. |
@@ -181,22 +181,24 @@ The `model` field selects what answers:
 | `my-assistant@latest` | the newest version |
 | `ollama:qwen2.5:3b` | a raw Ollama model, no system prompt or parameters added |
 | `hf:/path/or/hub-id` | a raw Hugging Face model served by transformers |
+| `gpu:Qwen/Qwen3-8B` | a raw model of the [inference service](#inference-services-vllm-sglang-llamacpp-lm-studio-cloud-apis) named `gpu` |
 
 The version's system prompt is prepended to the conversation (a system message in the request is appended to it),
-and its default parameters (`temperature`, `top_p`, `top_k`, `max_tokens`, `stop`, `seed`, `repeat_penalty`,
-`num_ctx`, …) apply unless the request overrides them. Each response carries an `X-MyLLM-Model-Version` header
+and its default parameters (`temperature`, `top_p`, `top_k`, `min_p`, `max_tokens`, `stop`, `seed`,
+`repeat_penalty`, `num_ctx`, `reasoning_effort`, …) apply unless the request overrides them. Each response carries an `X-MyLLM-Model-Version` header
 naming the exact version that answered.
 
 Works with Open WebUI, LibreChat, Continue, n8n, LangChain, LlamaIndex and anything else that speaks the OpenAI API.
 Interactive API docs: <http://localhost:8000/docs>.
 
-**Tool calling** (models served by Ollama that support tools – Qwen 2.5+, Llama 3.1+, Gemma 4, …): send `tools`
+**Tool calling** (models that support tools – Qwen 2.5+, Llama 3.1+, Gemma 4, … – served by Ollama or an
+inference service): send `tools`
 and optionally `tool_choice` (`auto`, `none` or `{"type": "function", "function": {"name": …}}`) exactly as with
 OpenAI. The model answers with `tool_calls` (`finish_reason: "tool_calls"`, also when streaming); run the tool
 and send its result back as a `{"role": "tool", "tool_call_id": …, "content": …}` message. Agent frameworks work
 unchanged. Tool conversations are not turned into training data.
 
-**Images** (vision models served by Ollama, e.g. Gemma 4, Qwen3.5/3.8): use OpenAI's content parts
+**Images** (vision models served by Ollama or an inference service, e.g. Gemma 4, Qwen3.5/3.8): use OpenAI's content parts
 `{"type": "image_url", "image_url": {"url": …}}` with a `data:` URL or an `http(s)` URL, which MyLLM downloads
 itself (public addresses only, redirects re-checked, at most `MYLLM_MAX_IMAGE_MB` per image and 16 per request).
 The playground has a 📎 button. Saved chats keep the text and an `[image]` marker, never the pixels.
@@ -206,11 +208,85 @@ with `"reasoning_effort": "none"` or `"think": false` (see below).
 
 ---
 
+## Inference services (vLLM, SGLang, llama.cpp, LM Studio, cloud APIs)
+
+Ollama is the easiest way to run models. For a GPU server with many users, the newest model families on day one or
+the highest throughput, a dedicated inference server is often better. MyLLM connects to any server that speaks the
+OpenAI API and gives its models everything Ollama's get: versions with system prompts and parameters, evaluations,
+saved chats, API keys and usage tracking. Your apps keep talking to MyLLM; which machine answers is a detail of
+the version.
+
+| Kind | Server | What MyLLM adapts |
+|---|---|---|
+| `vllm` | [vLLM](https://docs.vllm.ai) | `top_k`, `min_p`, `repetition_penalty` and `chat_template_kwargs` are passed on; **LoRA adapters are deployed at runtime** |
+| `sglang` | [SGLang](https://docs.sglang.ai) | the same, LoRA adapters included |
+| `llamacpp` | llama.cpp's `llama-server` | the sampling extras; the reasoning effort goes in `chat_template_kwargs` |
+| `lmstudio` | LM Studio | standard fields |
+| `tgi` | Hugging Face TGI | standard fields, no `reasoning_effort` |
+| `openai` | OpenAI and compatible cloud APIs | `max_tokens` is sent as `max_completion_tokens` |
+| `other` | anything else OpenAI-compatible | standard fields |
+| `auto` (default) | – | recognised from `/v1/models`: vLLM, SGLang and llama.cpp say who they are, anything else is `other` |
+
+Add a service under **Inference services** in the dashboard (it shows how to start each server), with
+`POST /api/services`, or in the environment:
+
+```bash
+MYLLM_SERVICES="gpu:vllm=http://192.168.1.50:8001,cloud:openai=https://api.example.com/v1"
+MYLLM_SERVICE_CLOUD_API_KEY=sk-...   # optional, per service
+```
+
+Entries are `name=url` or `name:kind=url`, separated by commas (a URL without a path gets `/v1`). Services from the
+environment are kept in sync at every start and are read-only in the dashboard. A service's models are then
+addressed as `<service>:<model id>` (as listed by its `/v1/models`), raw like `ollama:…`, or used as the base of
+a model's versions in the dashboard. `/v1/models` lists the models of every service that is reachable.
+
+* **Everything passes through**: streaming, tool calls (also when streamed in pieces), images (as `image_url`
+  parts), embeddings, and reasoning (`reasoning_content`, also sent back in multi-turn conversations).
+* **Reasoning**: `reasoning_effort` (`none`, `low`, `medium`, `high`, …) and `"think": false` are translated
+  for each server (for vLLM and SGLang also `chat_template_kwargs.enable_thinking`). Send `chat_template_kwargs`
+  for any other switch of a model's chat template.
+* **Defaults per service**: the `extra_body` option adds fields to every request to that service (for example
+  `{"top_k": 20}`); fields of the request win. `timeout` sets how long to wait for it.
+* **API keys** of services are stored in MyLLM's database (and so in backups), sent only to their service, and
+  never shown in full again.
+
+**Starting vLLM** (Linux with an NVIDIA GPU), for example:
+
+```bash
+pip install vllm
+VLLM_ALLOW_RUNTIME_LORA_UPDATING=True vllm serve Qwen/Qwen3-8B --port 8001 \
+  --enable-auto-tool-choice --tool-call-parser hermes --reasoning-parser qwen3 \
+  --enable-lora --max-lora-rank 64
+```
+
+The tool-call and reasoning parsers depend on the model family (see vLLM's recipes); without them tools and
+reasoning come back as plain text. The last line and the environment variable are only needed for fine-tuned
+adapters.
+
+**Fine-tuned adapters on vLLM / SGLang.** Pick the service as *Deploy to* when you fine-tune with LoRA or QLoRA:
+the adapter is not merged or converted, it is copied to `<data>/models/<model>/v<N>-adapter` and loaded into the
+running server as `myllm-<model>-v<N>`, in seconds. The server keeps running its base model and serves every
+adapter on top of it, so the adapter must be trained on that same base model (MyLLM warns when it is not). The
+same works for *Import trained weights* with the `myllm-artifacts.tar.gz` of a remote run, or any PEFT adapter.
+What the server needs:
+
+* vLLM: `--enable-lora`, `VLLM_ALLOW_RUNTIME_LORA_UPDATING=True`, and `--max-lora-rank` at least your LoRA rank `r`
+  (vLLM's default is 16). SGLang: `--enable-lora --max-lora-rank 64 --lora-target-modules all`.
+* It must be able to read the adapter folder: run it on the same machine, or set the service's `adapter_root`
+  option to where MyLLM's data folder is mounted on its side (for example `/data` for a container started with
+  `-v ./data:/data`).
+
+When the server restarts it forgets its adapters; MyLLM loads them again on their first request. Deleting a
+version unloads its adapter.
+
+---
+
 ## Fine-tuning
 
 The trainer (`myllm/training/train.py`) is a single standalone script around 🤗 transformers + PEFT:
 
-* **LoRA** (default) – trains small adapter matrices, then merges them into the base model.
+* **LoRA** (default) – trains small adapter matrices, then merges them into the base model (or deploys them as
+  they are to a [vLLM / SGLang service](#inference-services-vllm-sglang-llamacpp-lm-studio-cloud-apis)).
 * **QLoRA** – the same on a 4-bit base model; the cheapest way to tune 7–8B models (NVIDIA only).
 * **Full** – updates every weight; needs a lot of GPU memory.
 
@@ -419,6 +495,8 @@ Environment variables (all optional):
 | `MYLLM_IMAGE_URLS` | `public` | images given by `http(s)` URL: `public` downloads them (public addresses only), `off` accepts only `data:` URLs |
 | `MYLLM_MAX_IMAGE_MB` | `20` | largest accepted image |
 | `MYLLM_FREE_GPU_FOR_TRAINING` | `true` | unload Ollama's models from the GPU before a training job that uses it |
+| `MYLLM_SERVICES` | – | [inference services](#inference-services-vllm-sglang-llamacpp-lm-studio-cloud-apis) to connect: `name=url` or `name:kind=url`, comma-separated |
+| `MYLLM_SERVICE_<NAME>_API_KEY` | – | API key for the service `<name>` from `MYLLM_SERVICES` |
 | `HF_TOKEN`, `HF_HOME` | – | Hugging Face credentials / cache location |
 
 ## Security
@@ -426,6 +504,8 @@ Environment variables (all optional):
 * The dashboard and `/api/*` require the admin token; `/v1/*` accepts API keys (stored as SHA-256 hashes,
   shown once) or the admin token. Keys can be revoked at any time.
 * Uploaded archives are extracted with path-traversal and link checks.
+* API keys of inference services are stored in the database (and in backups) and never returned in full by the
+  API; protect the data folder and backups accordingly.
 * Image URLs in chat requests are only fetched from public addresses (no localhost, private networks or cloud
   metadata endpoints, also after redirects), with a size limit; `MYLLM_IMAGE_URLS=off` disables fetching.
 * Conversations are only stored when you chat in the playground with *Save chats* on, or when you enable
