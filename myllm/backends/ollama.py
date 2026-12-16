@@ -31,7 +31,7 @@ _CHUNK = 4 * 1024 * 1024
 # Ollama formats newer families with built-in code ("renderers") instead of a chat template. First release that
 # knows each one, from the "requires" field of Ollama's official models (qwen3.5 / qwen3.6: 0.30.0, gemma4: 0.30.9,
 # qwen3.8: 0.32.12), and an older renderer of the same architecture to use on an Ollama that is too old.
-RENDERER_MIN_VERSION = {"qwen3.5": (0, 30, 0), "gemma4": (0, 30, 9), "qwen3.8": (0, 32, 12)}
+RENDERER_MIN_VERSION = {"qwen3.5": (0, 30, 0), "gemma4": (0, 30, 9), "qwen3.8": (0, 32, 12), "qwen4": (0, 40, 21)}
 RENDERER_FALLBACK = {"qwen3.8": "qwen3.5"}
 
 

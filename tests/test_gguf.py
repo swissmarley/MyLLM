@@ -151,6 +151,8 @@ def test_gguf_metadata_and_chat_profiles(tmp_path):
     assert ollama_chat_profile("gemma4", "") == {"renderer": "gemma4", "parser": "gemma4"}
     assert ollama_chat_profile("gemma4_unified", "") == {"renderer": "gemma4", "parser": "gemma4"}
     assert ollama_chat_profile("llama", "") == {} and ollama_chat_profile(None) == {}
+    for arch in ("qwen4_moe", "qwen4_moe_text", "qwen4exp"):  # Ollama's qwen4:35b-a3b uses renderer/parser qwen4
+        assert ollama_chat_profile(arch, "Qwen/Qwen4-35B-A3B") == {"renderer": "qwen4", "parser": "qwen4"}
 
 
 def test_import_sets_ollama_renderer_for_new_families(settings, fake_ollama, tmp_path):

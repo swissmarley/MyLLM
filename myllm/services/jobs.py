@@ -92,6 +92,8 @@ def ollama_chat_profile(arch: str | None, name_hint: str = "") -> dict[str, str]
         return {"renderer": "gemma4", "parser": "gemma4"}
     if arch in ("qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text", "qwen35", "qwen35moe"):
         return {"renderer": "qwen3.8" if "3.8" in hint else "qwen3.5", "parser": "qwen3.5"}
+    if arch.startswith("qwen4"):  # qwen4_moe / qwen4_moe_text (Hugging Face), qwen4exp (GGUF), as Ollama's qwen4:*
+        return {"renderer": "qwen4", "parser": "qwen4"}
     return {}
 
 
@@ -374,6 +376,8 @@ class JobRunner:
                     metrics["history"] = metrics["history"][-MAX_HISTORY:]
                     metrics["loss"] = event.get("loss")
                     metrics["eta_seconds"] = event.get("eta_seconds")
+                    if event.get("gpu_memory_gb") is not None:
+                        metrics["gpu_memory_gb"] = event["gpu_memory_gb"]
                     if event.get("total_steps"):
                         update["progress"] = round(0.95 * event["step"] / event["total_steps"], 4)
                 elif kind == "eval":

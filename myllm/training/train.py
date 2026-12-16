@@ -553,6 +553,8 @@ def train(cfg: dict) -> dict:
                 "loss": round(state["running"] / max(state["running_n"], 1), 5), "lr": scheduler.get_last_lr()[0],
                 "eta_seconds": round(elapsed / step * (total_steps - step), 1),
             }
+            if device.type == "cuda":  # the most GPU memory the trainer has held so far
+                point["gpu_memory_gb"] = round(torch.cuda.max_memory_reserved(device) / 1024**3, 2)
             history.append(point)
             emit("progress", **point)
             state["running"], state["running_n"] = 0.0, 0
@@ -581,6 +583,12 @@ def train(cfg: dict) -> dict:
             emit("eval", epoch=epoch, step=state["step"], val_loss=round(val_loss, 5))
     step = state["step"]
     train_seconds = round(time.time() - started, 1)
+    peak_gpu = None
+    if device.type == "cuda":  # before the test prompts, whose generation is not training
+        peak_gpu = (round(torch.cuda.max_memory_reserved(device) / 1024**3, 2),
+                    round(torch.cuda.max_memory_allocated(device) / 1024**3, 2))
+        log(f"Peak GPU memory while training: {peak_gpu[0]} GB reserved by PyTorch ({peak_gpu[1]} GB in use); "
+            f"the GPU also needs ~0.5 GB for the CUDA context")
     samples = sample_answers(model, tokenizer, cfg.get("sample_prompts") or [], device, torch,
                              think=None if any(has_reasoning(r) for r in rows) else False)
 
@@ -594,6 +602,8 @@ def train(cfg: dict) -> dict:
         "train_examples": len(train_examples),
         "trainable_params": trainable,
     }
+    if peak_gpu:
+        metrics["peak_gpu_memory_gb"], metrics["peak_gpu_allocated_gb"] = peak_gpu
     if samples:
         metrics["samples"] = samples
     merged_dir = output_dir / "merged"

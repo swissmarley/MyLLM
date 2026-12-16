@@ -1162,7 +1162,9 @@ routes.jobs = async (param) => {
         ${[["Progress", `${Math.round((job.progress || 0) * 100)}%`], ["Stage", esc(m.stage || job.status)],
            ["Loss", fmt.dec(m.loss)], ["Val loss", fmt.dec(m.val_loss)], ["ETA", active ? fmt.dur(m.eta_seconds) : "–"],
            ["Steps", m.total_steps ? `${m.history?.at(-1)?.step || 0} / ${m.total_steps}` : "–"],
-           ["Examples", fmt.num(m.train_examples)], ["Device", esc(m.device || "–")]]
+           ["Examples", fmt.num(m.train_examples)],
+           ["Device", esc(m.device || "–") + (r.metrics?.peak_gpu_memory_gb || m.gpu_memory_gb
+             ? `<div class="small muted">peak ${r.metrics?.peak_gpu_memory_gb || m.gpu_memory_gb} GB GPU memory</div>` : "")]]
           .map(([l, v]) => `<div class="card stat"><div class="label">${l}</div><div class="value" style="font-size:18px">${v}</div></div>`).join("")}
       </div>
       ${job.type === "train" ? `<div class="card"><h2>Loss</h2>${lineChart([
