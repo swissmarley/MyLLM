@@ -54,10 +54,22 @@ def test_api_base_and_request_body():
     cloud = request_body("m", [{"role": "user", "content": "hi"}], params, None, kind="openai", stream=True)
     assert "top_k" not in cloud and "chat_template_kwargs" not in cloud and "repetition_penalty" not in cloud
     assert cloud["max_completion_tokens"] == 64 and cloud["stream_options"] == {"include_usage": True}
+    # vLLM turns the effort into the templates' on/off switch itself, after its --reasoning-effort-map
     effort = request_body("m", [], {"reasoning_effort": "off"}, None, kind="vllm", stream=False)
     assert effort["reasoning_effort"] == "none" and "chat_template_kwargs" not in effort
+    # SGLang and llama.cpp get the switch from MyLLM (only "none" turns thinking off)
+    sglang = request_body("m", [], {"reasoning_effort": "none"}, None, kind="sglang", stream=False)
+    assert sglang["reasoning_effort"] == "none" and sglang["chat_template_kwargs"] == {"enable_thinking": False}
     llama = request_body("m", [], {"reasoning_effort": "low"}, None, kind="llamacpp", stream=False)
-    assert llama["chat_template_kwargs"] == {"reasoning_effort": "low"} and "reasoning_effort" not in llama
+    assert llama["chat_template_kwargs"] == {"reasoning_effort": "low", "enable_thinking": True}
+    assert "reasoning_effort" not in llama
+    own = request_body("m", [], {"reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": True}},
+                       None, kind="sglang", stream=False)
+    assert own["chat_template_kwargs"] == {"enable_thinking": True}  # what the request says wins
+    for kind in ("openai", "tgi", "other"):  # servers that may refuse chat_template_kwargs never get it
+        body = request_body("m", [], {"reasoning_effort": "none"}, None, kind=kind, stream=False)
+        assert "chat_template_kwargs" not in body
+        assert ("reasoning_effort" in body) is (kind != "tgi")
 
 
 def test_parse_services_env():

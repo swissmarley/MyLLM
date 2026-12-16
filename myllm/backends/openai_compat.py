@@ -120,6 +120,11 @@ def request_body(ref: str, messages: list[dict[str, Any]], params: dict[str, Any
             template_kwargs.setdefault("reasoning_effort", effort)
         elif kind != "tgi":
             body["reasoning_effort"] = effort
+        if kind in ("sglang", "llamacpp"):
+            # chat templates with a plain on/off switch (Qwen 3.x, GLM, Gemma 4) ignore the effort: set the switch
+            # too (only "none" turns thinking off). Not for vLLM: it does the same itself, after applying its
+            # --reasoning-effort-map (which may map an effort to "none")
+            template_kwargs.setdefault("enable_thinking", effort != "none")
     elif params.get("think") is not None and kind in EXTRAS_KINDS:
         # the switch Qwen 3.x / Qwen 4, GLM and Gemma 4 chat templates read (Qwen 4: False = reasoning_effort "off")
         template_kwargs.setdefault("enable_thinking", bool(params["think"]))

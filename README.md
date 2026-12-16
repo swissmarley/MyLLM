@@ -243,8 +243,10 @@ a model's versions in the dashboard. `/v1/models` lists the models of every serv
 * **Everything passes through**: streaming, tool calls (also when streamed in pieces), images (as `image_url`
   parts), embeddings, and reasoning (`reasoning_content`, also sent back in multi-turn conversations).
 * **Reasoning**: `reasoning_effort` (`none`, `low`, `medium`, `high`, …) and `"think": false` are translated
-  for each server (for vLLM and SGLang also `chat_template_kwargs.enable_thinking`). Send `chat_template_kwargs`
-  for any other switch of a model's chat template.
+  for each server. Chat templates with a plain on/off switch (Qwen 3.x, GLM, Gemma 4) also get
+  `chat_template_kwargs.enable_thinking`: vLLM sets it itself from the effort (only `none` turns thinking off,
+  after applying its `--reasoning-effort-map`), MyLLM sets it for SGLang and llama.cpp. Send
+  `chat_template_kwargs` for any other switch of a model's chat template.
 * **Defaults per service**: the `extra_body` option adds fields to every request to that service (for example
   `{"top_k": 20}`); fields of the request win. `timeout` sets how long to wait for it.
 * **API keys** of services are stored in MyLLM's database (and so in backups), sent only to their service, and
@@ -262,6 +264,22 @@ VLLM_ALLOW_RUNTIME_LORA_UPDATING=True vllm serve Qwen/Qwen3-8B --port 8001 \
 The tool-call and reasoning parsers depend on the model family (see vLLM's recipes); without them tools and
 reasoning come back as plain text. The last line and the environment variable are only needed for fine-tuned
 adapters.
+
+**No NVIDIA GPU at hand?** vLLM's official CPU image (Linux, x86-64; best with AVX-512, AVX2 has fewer features)
+runs small models slowly, but well enough to try all of this. Tested with vLLM 0.35 and Qwen3-0.6B on 4 CPU cores
+with AVX-512: a LoRA fine-tune deployed at runtime, reasoning on and
+off, tool calls (also streamed), evaluations; 7–13 tokens/s for one request, 32–41 for four at once, and MyLLM's
+own latency was within the noise (10 ms at most):
+
+```bash
+docker run --rm --network host --shm-size 2g -v ~/.cache/huggingface:/root/.cache/huggingface \
+  -v "$PWD/data:$PWD/data" -e VLLM_ALLOW_RUNTIME_LORA_UPDATING=True vllm/vllm-openai-cpu:v0.35.0-x86_64 \
+  Qwen/Qwen3-0.6B --port 8001 --enable-auto-tool-choice --tool-call-parser hermes --reasoning-parser qwen3 \
+  --enable-lora --max-lora-rank 64
+```
+
+Run it from the folder MyLLM runs in: `-v "$PWD/data:$PWD/data"` shows MyLLM's data folder to the container at
+the same path, so it finds the adapters MyLLM deploys.
 
 **Fine-tuned adapters on vLLM / SGLang.** Pick the service as *Deploy to* when you fine-tune with LoRA or QLoRA:
 the adapter is not merged or converted, it is copied to `<data>/models/<model>/v<N>-adapter` and loaded into the
