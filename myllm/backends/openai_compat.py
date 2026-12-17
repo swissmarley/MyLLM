@@ -11,6 +11,8 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import logging
+import re
 from typing import Any, AsyncIterator, Callable
 from urllib.parse import urlsplit, urlunsplit
 
@@ -19,8 +21,11 @@ import httpx
 from .base import Backend, BackendError, BackendHealth, ChatResult, StreamChunk, new_call_id, normalize_tool_calls, \
     parse_arguments
 
+log = logging.getLogger("myllm.services")
+
 KINDS = ("auto", "vllm", "sglang", "llamacpp", "lmstudio", "tgi", "openai", "other")
-# what /v1/models says in "owned_by" on each server, to recognise it ("auto")
+# how "owned_by" in /v1/models starts on each server, to recognise it ("auto"): vLLM's Rust front end, its default
+# for text-only models from 0.36, says "vllm-frontend-rs"
 _OWNERS = {"vllm": "vllm", "sglang": "sglang", "llamacpp": "llamacpp"}
 # servers that take sampling extras (top_k, min_p, repetition_penalty) and chat_template_kwargs; OpenAI's own API
 # and some others refuse fields they do not know, so they get the standard ones only
@@ -30,6 +35,14 @@ _LORA_ENDPOINTS = {"vllm": "api", "sglang": "root"}
 _LABELS = {"vllm": "vLLM", "sglang": "SGLang", "llamacpp": "llama.cpp server", "lmstudio": "LM Studio",
            "tgi": "TGI", "openai": "OpenAI-compatible API", "other": "OpenAI-compatible server",
            "auto": "OpenAI-compatible server"}
+# reasoning efforts from least to most. A model may know only some of them (Qwen 4: off, low, high, xhigh): its server
+# refuses the others, unless told what they stand for (vLLM's --reasoning-effort-map)
+_EFFORT_LEVELS = {"none": 0, "off": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4, "xhigh": 5, "max": 6}
+# where such a refusal lists the efforts the model knows. vLLM's Python front end: "unsupported reasoning_effort
+# value: 'medium', expected one of ('xhigh', 'high', 'low', 'off')"; its Rust one: "...; expected xhigh, high, low,
+# or off", "Supported values are: low, medium, high.", "must be minimal, low, medium, high, xhigh, or max, got none"
+_EFFORT_LIST = re.compile(r"\b(?:expected|supported values are|must be)\b(.*?)(?:,?\s*\bgot\b|$)", re.I | re.S)
+_EFFORT_WORD = re.compile(r"\b(none|off|minimal|low|medium|high|xhigh|max)\b", re.I)
 
 
 def api_base(url: str) -> str:
@@ -140,6 +153,42 @@ def request_body(ref: str, messages: list[dict[str, Any]], params: dict[str, Any
     return _merge(extra_body or {}, body)
 
 
+def known_effort(asked: str, refusal: str) -> str | None:
+    """The reasoning effort to ask for instead of ``asked``, when the service refused it because its model does not
+    know it: the closest one the model knows, the higher of two as close (Qwen 4: medium -> high, minimal -> low,
+    max -> xhigh). None when the refusal is about something else."""
+    level = _EFFORT_LEVELS.get(str(asked).lower())
+    if level is None or not re.search(r"reasoning[_ ]effort", refusal, re.I):
+        return None
+    match = _EFFORT_LIST.search(refusal)
+    known = {word.lower() for word in _EFFORT_WORD.findall(match.group(1))} if match else set()
+    if not known:
+        return None
+    best = min(known, key=lambda name: (abs(_EFFORT_LEVELS[name] - level), -_EFFORT_LEVELS[name]))
+    if _EFFORT_LEVELS[best] == level:  # it knows this one: refused for another reason
+        return None
+    return "none" if _EFFORT_LEVELS[best] == 0 else best
+
+
+def with_known_effort(body: dict[str, Any], refusal: str) -> dict[str, Any] | None:
+    """``body`` again with an effort its model knows, if the service refused the one it asked for; else None."""
+    kwargs = dict(body.get("chat_template_kwargs") or {})
+    asked = body.get("reasoning_effort") or kwargs.get("reasoning_effort")
+    effort = known_effort(asked, refusal) if isinstance(asked, str) else None
+    if effort is None:
+        return None
+    retry = dict(body)
+    if "reasoning_effort" in retry:
+        retry["reasoning_effort"] = effort
+    if "reasoning_effort" in kwargs:
+        kwargs["reasoning_effort"] = effort
+    if "enable_thinking" in kwargs:
+        kwargs["enable_thinking"] = effort != "none"
+    if kwargs:
+        retry["chat_template_kwargs"] = kwargs
+    return retry
+
+
 def _finish(reason: str | None, called_tools: bool) -> str:
     if called_tools:
         return "tool_calls"
@@ -157,6 +206,7 @@ class OpenAIServiceBackend(Backend):
         self.base_url = api_base(base_url)
         self.configured_kind = kind if kind in KINDS else "auto"
         self.detected_kind: str | None = None
+        self._effort_warned: set[tuple[str, str]] = set()  # (model, effort) already logged as unknown
         self.options = dict(options or {})
         # maps a model ref to the LoRA adapter to load when the service does not know it (after a restart)
         self.adapter_lookup: Callable[[str], str | None] | None = None
@@ -218,6 +268,26 @@ class OpenAIServiceBackend(Backend):
             except BackendError:
                 pass
 
+    async def _recover(self, ref: str, body: dict[str, Any], exc: BackendError,
+                       tried: set[str]) -> dict[str, Any] | None:
+        """What to send after the service refused ``body``, at most once per cause: the request with a reasoning
+        effort its model knows, or the same request once a LoRA adapter the service forgot is loaded again."""
+        if exc.status == 400 and "effort" not in tried:
+            retry = with_known_effort(body, str(exc))
+            if retry is not None:
+                tried.add("effort")
+                asked = body.get("reasoning_effort") or (body.get("chat_template_kwargs") or {}).get("reasoning_effort")
+                if (ref, asked) not in self._effort_warned:
+                    self._effort_warned.add((ref, asked))
+                    effort = retry.get("reasoning_effort") or retry["chat_template_kwargs"]["reasoning_effort"]
+                    log.warning("%s: %s does not know the reasoning effort '%s', '%s' is used instead (on vLLM, "
+                                "--reasoning-effort-map chooses)", self.label, ref, asked, effort)
+                return retry
+        if "adapter" not in tried and await self._reload_adapter(ref, exc):
+            tried.add("adapter")
+            return body
+        return None
+
     async def _reload_adapter(self, ref: str, exc: BackendError) -> bool:
         """The service forgot a LoRA adapter MyLLM loaded (e.g. it restarted): load it again. True if it did."""
         if exc.status != 404 or self.adapter_lookup is None:
@@ -236,12 +306,16 @@ class OpenAIServiceBackend(Backend):
     async def chat(self, ref, messages, params, tools=None) -> ChatResult:
         await self._ensure_kind()
         body = self._body(ref, messages, params, tools, False)
-        try:
-            response = await self._request("POST", "chat/completions", json=body)
-        except BackendError as exc:
-            if not await self._reload_adapter(ref, exc):
-                raise
-            response = await self._request("POST", "chat/completions", json=body)
+        tried: set[str] = set()
+        while True:
+            try:
+                response = await self._request("POST", "chat/completions", json=body)
+                break
+            except BackendError as exc:
+                retry = await self._recover(ref, body, exc, tried)
+                if retry is None:
+                    raise
+                body = retry
         data = response.json()
         choice = (data.get("choices") or [{}])[0]
         message = choice.get("message") or {}
@@ -259,14 +333,19 @@ class OpenAIServiceBackend(Backend):
     async def stream_chat(self, ref, messages, params, tools=None) -> AsyncIterator[StreamChunk]:
         await self._ensure_kind()
         body = self._body(ref, messages, params, tools, True)
-        try:
-            async for chunk in self._stream(body):
-                yield chunk
-        except BackendError as exc:
-            if exc.status != 404 or not await self._reload_adapter(ref, exc):
-                raise
-            async for chunk in self._stream(body):
-                yield chunk
+        tried: set[str] = set()
+        while True:
+            started = False
+            try:
+                async for chunk in self._stream(body):
+                    started = True
+                    yield chunk
+                return
+            except BackendError as exc:
+                retry = None if started else await self._recover(ref, body, exc, tried)
+                if retry is None:
+                    raise
+                body = retry
 
     async def _stream(self, body: dict[str, Any]) -> AsyncIterator[StreamChunk]:
         calls: dict[int, dict[str, Any]] = {}  # tool calls arrive in pieces: index -> {id, name, arguments}
@@ -337,7 +416,8 @@ class OpenAIServiceBackend(Backend):
         models = [m for m in (response.json().get("data") or []) if isinstance(m, dict) and m.get("id")]
         if self.configured_kind == "auto" and self.detected_kind is None:
             owners = {str(m.get("owned_by") or "").lower() for m in models}
-            self.detected_kind = next((kind for owner, kind in _OWNERS.items() if owner in owners), "other")
+            self.detected_kind = next((kind for owner, kind in _OWNERS.items()
+                                       if any(name.startswith(owner) for name in owners)), "other")
         return models
 
     async def health(self) -> BackendHealth:

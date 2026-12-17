@@ -118,9 +118,10 @@ trainer both use it directly.
 Settings (`MYLLM_*`, `HF_TOKEN`, …) are user environment variables, e.g. `setx HF_TOKEN hf_...`; restart the task
 afterwards. With little GPU memory (8 GB on a laptop RTX 4060, for example) MyLLM unloads Ollama's models from the
 GPU before a training job starts, so the two don't compete for it (`MYLLM_FREE_GPU_FOR_TRAINING=false` turns this
-off). As a rough guide, 8 GB is enough for QLoRA on models up to about 3–4B parameters; train bigger ones on a
-rented GPU with a remote bundle (see *Fine-tuning*). A laptop that goes to sleep stops serving: change the power
-settings if other devices use it.
+off). 8 GB is tight for training: at best QLoRA on models up to about 4B parameters with 1024-token sequences
+(not yet confirmed on a real 8 GB GPU), while Qwen3.5-9B in 4-bit does not fit at all (see *Rough GPU memory
+needs* under *Fine-tuning* for what was measured). Train bigger models on a rented GPU with a remote bundle. A laptop that goes to sleep stops
+serving: change the power settings if other devices use it.
 
 Docker Desktop (WSL 2 backend) works too, including the GPU compose file if Docker Desktop's GPU support is set up,
 but the native install avoids the extra virtual machine and its memory.
@@ -225,7 +226,7 @@ the version.
 | `tgi` | Hugging Face TGI | standard fields, no `reasoning_effort` |
 | `openai` | OpenAI and compatible cloud APIs | `max_tokens` is sent as `max_completion_tokens` |
 | `other` | anything else OpenAI-compatible | standard fields |
-| `auto` (default) | – | recognised from `/v1/models`: vLLM, SGLang and llama.cpp say who they are, anything else is `other` |
+| `auto` (default) | – | recognised from `/v1/models`: vLLM (its Python and its Rust front end), SGLang and llama.cpp say who they are, anything else is `other` |
 
 Add a service under **Inference services** in the dashboard (it shows how to start each server), with
 `POST /api/services`, or in the environment:
@@ -246,7 +247,10 @@ a model's versions in the dashboard. `/v1/models` lists the models of every serv
   for each server. Chat templates with a plain on/off switch (Qwen 3.x, GLM, Gemma 4) also get
   `chat_template_kwargs.enable_thinking`: vLLM sets it itself from the effort (only `none` turns thinking off,
   after applying its `--reasoning-effort-map`), MyLLM sets it for SGLang and llama.cpp. Send
-  `chat_template_kwargs` for any other switch of a model's chat template.
+  `chat_template_kwargs` for any other switch of a model's chat template. A model may know only some efforts
+  (Qwen 4: `off`, `low`, `high`, `xhigh`): when the server refuses one, MyLLM asks again with the closest one
+  the model knows (`medium` → `high`, `minimal` → `low`, `max` → `xhigh`) and says so once in its log. Start
+  vLLM with `--reasoning-effort-map` to choose the mapping yourself.
 * **Defaults per service**: the `extra_body` option adds fields to every request to that service (for example
   `{"top_k": 20}`); fields of the request win. `timeout` sets how long to wait for it.
 * **API keys** of services are stored in MyLLM's database (and so in backups), sent only to their service, and
@@ -264,6 +268,32 @@ VLLM_ALLOW_RUNTIME_LORA_UPDATING=True vllm serve Qwen/Qwen3-8B --port 8001 \
 The tool-call and reasoning parsers depend on the model family (see vLLM's recipes); without them tools and
 reasoning come back as plain text. The last line and the environment variable are only needed for fine-tuned
 adapters.
+
+vLLM compiles some of its GPU kernels (Triton, FlashInfer) when it starts a model, so the machine needs a C
+compiler and Python's headers (`sudo apt install gcc python3-dev` on Debian and Ubuntu). Without them vLLM stops
+with `RuntimeError: Failed to find C compiler`; slim container images and rented GPU boxes often lack both. From
+vLLM 0.36, text-only models are served by a new Rust front end (`VLLM_USE_RUST_FRONTEND=0` brings back the Python
+one); MyLLM recognises both, and both load LoRA adapters at runtime.
+
+**Qwen 4** needs a vLLM newer than 0.35 (in December 2026, the nightly build) and its own parsers:
+
+```bash
+uv pip install -U vllm --torch-backend=auto --extra-index-url https://wheels.vllm.ai/nightly
+vllm serve Qwen/Qwen4-35B-A3B-FP8 --port 8002 --trust-remote-code --max-model-len 32768 \
+  --enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4 \
+  --reasoning-effort-map '{"minimal": "low", "medium": "high", "max": "xhigh"}'
+```
+
+Verified on a rented NVIDIA L40S (48 GB, December 2026) with vLLM 0.36.0rc1 (nightly) and the FP8 checkpoint,
+as a MyLLM service: reasoning on (the default and `low`) and off (`reasoning_effort: "none"` and
+`"think": false`), streaming, tool calls (also streamed) and the answer after the tool's result, a question about
+an image, a model version with a system prompt in Italian, and an evaluation. One request ran at 98 tokens/s,
+eight at once at 450 in all, and MyLLM added 3 ms to the latency (0.154 s straight to vLLM, 0.157 s through
+MyLLM). The weights take 36 GB of the GPU, which left room for about 100,000 tokens of KV cache with
+`--gpu-memory-utilization 0.93`. Started without the effort map, vLLM refused `medium`; MyLLM now asks again
+with `high`, as described above. The same model from Ollama 0.40.23 (`qwen4:35b-a3b`) worked through MyLLM too:
+thinking on and off, streaming at ~150 tokens/s, tool calls and images; a training job on the same GPU first
+unloaded it from Ollama.
 
 **No NVIDIA GPU at hand?** vLLM's official CPU image (Linux, x86-64; best with AVX-512, AVX2 has fewer features)
 runs small models slowly, but well enough to try all of this. Tested with vLLM 0.35 and Qwen3-0.6B on 4 CPU cores
@@ -355,6 +385,18 @@ only if it scores at least as well.
 Rough GPU memory needs (batch size 1–4, 1–2k token sequences): LoRA on 0.5–1.5B models fits a free 16 GB T4;
 QLoRA on 7–8B models needs ~10–16 GB; LoRA in 16-bit on 7–8B models needs ~24 GB+; full fine-tuning needs
 several times more. CPU training only makes sense for toy models.
+
+The vocabulary counts as much as the parameters. The loss needs a score for every token of the vocabulary at
+every position: in float32 that is about 1 GB per 1024-token sequence for Qwen3.5/3.8 (248K tokens) and Gemma 4
+(262K). The trainer therefore computes the loss in chunks when those scores would take more than 5% of the GPU's
+memory: the same loss and gradients, but for a 248K vocabulary and 1024 tokens that step needs 0.4 GB instead of
+2.7 GB (measured on a CPU). `chunked_loss` in the training request or a bundle's `config.json` sets it: `"auto"`
+(the default), `true` or `false`.
+
+Measured on a rented GPU limited to 7 GiB, to stand in for an 8 GB laptop GPU (December 2026): Qwen3.5-9B in
+4-bit needs 7.2 GiB for its weights alone, so it does not fit. LoRA on Qwen3.5-2B and QLoRA on Qwen3.5-4B (1024 tokens,
+batch size 1) loaded but ran out of memory in the loss, with 6.2–6.4 GiB in use and another 1 GB asked for its
+scores. That was before the loss in chunks; whether they fit with it has not been measured on a GPU yet.
 
 For gated base models (Llama, Gemma) accept the licence on Hugging Face and set `HF_TOKEN`.
 

@@ -116,6 +116,7 @@ class TrainIn(BaseModel):
     seed: int = 42
     max_steps: int | None = None
     precision: Literal["auto", "bf16", "fp16", "fp32"] = "auto"
+    chunked_loss: bool | Literal["auto"] = "auto"  # the loss in chunks, for large vocabularies on small GPUs
     target: str = "ollama"  # ollama | hf | an inference service that loads LoRA adapters (vLLM, SGLang)
     system_prompt: str | None = None
     params: dict[str, Any] | None = None
@@ -485,8 +486,11 @@ async def _check_target(platform: Platform, target: str, method: str = "lora") -
             raise registry.Invalid(f"Cannot check that '{target}' loads LoRA adapters: {health.detail}. Start it, "
                                    f"or set its kind to vllm or sglang.")
     if not backend.supports_lora:
+        unsure = getattr(backend, "configured_kind", "") == "auto"  # recognised from /v1/models: may be wrong
         raise registry.Invalid(f"'{target}' ({backend.label}) cannot load LoRA adapters at runtime: that needs "
-                               f"vLLM (--enable-lora) or SGLang. Deploy to ollama or hf instead.")
+                               f"vLLM (--enable-lora) or SGLang." + (" If it is one, set its kind to vllm or sglang."
+                                                                     if unsure else "")
+                               + " Deploy to ollama or hf instead.")
 
 
 @router.get("/jobs")

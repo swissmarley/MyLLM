@@ -15,6 +15,7 @@ config.json keys (only the first three are required):
     epochs, learning_rate, batch_size, grad_accum, max_seq_len, lora_r, lora_alpha, lora_dropout,
     lora_target_modules, warmup_ratio, weight_decay, val_split, seed, max_steps, gradient_checkpointing,
     train_on_prompt, merge, precision ("auto" | "bf16" | "fp16" | "fp32"), logging_steps, max_grad_norm,
+    chunked_loss ("auto" | true | false: the loss over large vocabularies in chunks, to save GPU memory),
     sample_prompts: list of prompts answered by the trained model right after training (shown in the log)
     gguf ("q8_0" | "f16" | "bf16" | null): also export the merged model as GGUF for Ollama / llama.cpp
     (downloads llama.cpp's converter with git on first use; llama_cpp_dir / llama_cpp_ref to customise)
@@ -65,6 +66,7 @@ DEFAULTS = {
     "logging_steps": 1,
     "max_grad_norm": 1.0,
     "gguf": None,
+    "chunked_loss": "auto",
 }
 
 # Used only when the base model has no chat template (typical for raw pre-trained checkpoints).
@@ -393,14 +395,111 @@ def merge_device_map(base_model: str, torch) -> dict:
     return {}
 
 
-def evaluate(model, examples, cfg, pad_id, device, dtype, torch):
+def make_loss(model, cfg: dict, device, torch):
+    """The training loss for a batch: the model's own (model(**batch).loss), or the same loss computed in chunks
+    when the logits would take much memory.
+
+    For every token the model scores the whole vocabulary. With Qwen3.5's 248K or Gemma 4's 262K entries the
+    float32 logits of one 1024-token row take ~1 GB, and the loss holds several copies of them: on an 8 GB GPU
+    the loss alone runs out of memory (measured: Qwen3.5 2B LoRA and 4B QLoRA at 1024 tokens). Chunked, the
+    trainer takes the hidden states the output layer would get, keeps the positions that count for the loss
+    (the assistant's tokens) and scores them a few hundred at a time, recomputing each chunk in the backward
+    pass instead of keeping it. Same loss and gradients, a little more compute.
+
+    cfg["chunked_loss"]: "auto" (default: when a batch's logits would take over 5% of the GPU's memory), true,
+    false, or a number of tokens per chunk."""
+    def plain(batch):
+        return model(**batch).loss
+
+    raw = cfg.get("chunked_loss", "auto")
+    tokens = raw if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0 else None
+    setting = "true" if tokens else str(raw).strip().lower()
+    if setting in ("false", "off", "no", "0", "none"):
+        return plain
+    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    head = base.get_output_embeddings() if hasattr(base, "get_output_embeddings") else None
+    vocab = getattr(head, "out_features", None)
+    if not isinstance(vocab, int) or vocab <= 0:
+        return plain
+    config = base.config.get_text_config() if hasattr(base.config, "get_text_config") else base.config
+    if any(getattr(config, key, None) not in (None, 1, 1.0) for key in ("logit_scale", "logits_scaling")):
+        return plain  # logits scaled in a way this function does not repeat (Cohere, Granite): the model's loss
+    softcap = getattr(config, "final_logit_softcapping", None)  # Gemma: tanh(logits / cap) * cap
+    parent, attr = next(((m, name) for m in base.modules() for name, child in m.named_children() if child is head),
+                        (None, None))
+    if parent is None:
+        return plain
+    full = cfg["batch_size"] * cfg["max_seq_len"] * vocab * 4  # float32 logits of a full batch
+    if device.type == "cuda":
+        memory = torch.cuda.get_device_properties(device).total_memory
+    else:
+        memory = available_memory_bytes() or 1 << 40
+    if setting not in ("true", "on", "yes", "1") and full <= 0.05 * memory:
+        return plain
+    chunk = tokens or max(32, (128 << 20) // (vocab * 4))  # ~128 MB of float32 logits at a time
+    log(f"Loss computed in chunks of {chunk} tokens: a batch's logits over the {vocab:,}-token vocabulary would take "
+        f"{full / 2**30:.1f} GB")
+
+    from torch.utils.checkpoint import checkpoint
+
+    cross_entropy = torch.nn.functional.cross_entropy
+
+    class Capture(torch.nn.Module):
+        """Stands in for the output layer during the forward pass: keeps its input, hands back a 1-wide tensor
+        (so the model's own logit soft cap, if any, costs nothing)."""
+        hidden = None
+
+        def forward(self, hidden):
+            self.hidden = hidden
+            return hidden.new_zeros(*hidden.shape[:-1], 1)
+
+    def chunk_loss(hidden, targets):
+        logits = head(hidden).float()
+        if softcap:
+            logits = torch.tanh(logits / softcap) * softcap
+        return cross_entropy(logits, targets, reduction="sum")
+
+    state = {"chunked": True}
+
+    def loss(batch):
+        if not state["chunked"]:
+            return plain(batch)
+        labels = batch["labels"]
+        capture = Capture()
+        setattr(parent, attr, capture)
+        try:
+            model(**{k: v for k, v in batch.items() if k != "labels"})
+        finally:
+            setattr(parent, attr, head)
+        hidden = capture.hidden
+        if hidden is None or tuple(hidden.shape[:2]) != tuple(labels.shape):
+            state["chunked"] = False  # the model does not use its output layer the usual way
+            log("This model cannot have its loss computed in chunks - using its own loss")
+            return plain(batch)
+        targets = labels[:, 1:]
+        keep = targets != -100
+        hidden, targets = hidden[:, :-1][keep], targets[keep]
+        if targets.numel() == 0:
+            return capture.hidden.sum() * 0.0
+        parts = []
+        for start in range(0, targets.numel(), chunk):
+            piece = (hidden[start:start + chunk], targets[start:start + chunk])
+            parts.append(checkpoint(chunk_loss, *piece, use_reentrant=False) if torch.is_grad_enabled()
+                         else chunk_loss(*piece))
+        return torch.stack(parts).sum() / targets.numel()
+
+    return loss
+
+
+def evaluate(model, examples, cfg, pad_id, device, dtype, torch, loss_fn=None):
+    loss_fn = loss_fn or (lambda batch: model(**batch).loss)
     model.eval()
     total, count = 0.0, 0
     with torch.no_grad():
         for batch in batches(examples, cfg["batch_size"], pad_id, False, random.Random(0)):
             batch = {k: v.to(device) for k, v in batch.items()}
             with torch.autocast(device_type=device.type, dtype=dtype, enabled=device.type == "cuda" and dtype != torch.float32):
-                loss = model(**batch).loss
+                loss = loss_fn(batch)
             total += float(loss.detach()) * batch["input_ids"].shape[0]
             count += batch["input_ids"].shape[0]
     model.train()
@@ -519,6 +618,7 @@ def train(cfg: dict) -> dict:
         model = get_peft_model(model, lora_cfg)
     trainable, total_params = count_parameters(model)
     log(f"Trainable parameters: {trainable:,} / {total_params:,} ({100 * trainable / total_params:.2f}%)")
+    loss_fn = make_loss(model, cfg, device, torch)
 
     steps_per_epoch = math.ceil(math.ceil(len(train_examples) / cfg["batch_size"]) / cfg["grad_accum"])
     total_steps = int(cfg["max_steps"]) if cfg.get("max_steps") else max(1, int(steps_per_epoch * cfg["epochs"]))
@@ -565,7 +665,7 @@ def train(cfg: dict) -> dict:
         for batch in batches(train_examples, cfg["batch_size"], tokenizer.pad_token_id, True, rng):
             batch = {k: v.to(device) for k, v in batch.items()}
             with torch.autocast(device_type=device.type, dtype=dtype, enabled=use_amp):
-                loss = model(**batch).loss / cfg["grad_accum"]
+                loss = loss_fn(batch) / cfg["grad_accum"]
             scaler.scale(loss).backward()
             state["running"] += float(loss.detach()) * cfg["grad_accum"]
             state["running_n"] += 1
@@ -578,7 +678,7 @@ def train(cfg: dict) -> dict:
         if pending and state["step"] < total_steps:  # flush the tail of the epoch
             optimizer_step()
         if val_examples:
-            val_loss = evaluate(model, val_examples, cfg, tokenizer.pad_token_id, device, dtype, torch)
+            val_loss = evaluate(model, val_examples, cfg, tokenizer.pad_token_id, device, dtype, torch, loss_fn)
             best_val = val_loss if best_val is None else min(best_val, val_loss)
             emit("eval", epoch=epoch, step=state["step"], val_loss=round(val_loss, 5))
     step = state["step"]

@@ -470,3 +470,141 @@ def test_parameter_count_includes_4bit_weights():
     plain = torch.nn.Linear(4, 4)
     plain.bias.requires_grad_(False)
     assert train.count_parameters(plain) == (16, 20)
+
+
+# --------------------------------------------------------------------------- loss in chunks (large vocabularies)
+
+def _lora(model):
+    import torch
+    from peft import LoraConfig, get_peft_model
+
+    model = get_peft_model(model, LoraConfig(r=4, lora_alpha=8, target_modules="all-linear", task_type="CAUSAL_LM"))
+    for name, p in model.named_parameters():  # LoRA's B starts at zero: give the adapter a say in the gradients
+        if "lora_B" in name:
+            torch.nn.init.normal_(p, std=0.02)
+    return model.train()
+
+
+def _batch(vocab: int):
+    import torch
+
+    torch.manual_seed(0)
+    ids = torch.randint(5, vocab, (2, 40))
+    labels = ids.clone()
+    labels[:, :12] = -100  # the prompt
+    labels[1, 30:] = -100  # padding
+    mask = torch.ones_like(ids)
+    mask[1, 30:] = 0
+    return {"input_ids": ids, "attention_mask": mask, "labels": labels}
+
+
+def _loss_and_grads(model, loss_fn, batch):
+    model.zero_grad(set_to_none=True)
+    loss = loss_fn(batch)
+    loss.backward()
+    return loss.item(), {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+
+
+def _tiny_config_model(kind: str):
+    import torch
+    from transformers import CohereConfig, CohereForCausalLM, Gemma2Config, Gemma2ForCausalLM
+
+    torch.manual_seed(0)
+    shape = {"vocab_size": 500, "hidden_size": 32, "intermediate_size": 64, "num_hidden_layers": 2,
+             "num_attention_heads": 2, "num_key_value_heads": 1}
+    if kind == "gemma2":  # large logits and a strong soft cap, so that leaving the cap out would change the loss
+        model = Gemma2ForCausalLM(Gemma2Config(**shape, head_dim=16, final_logit_softcapping=0.5,
+                                               attn_implementation="eager"))
+        torch.nn.init.normal_(model.get_output_embeddings().weight, std=1.0)
+        return model
+    return CohereForCausalLM(CohereConfig(**shape, logit_scale=0.0625))
+
+
+@needs_torch
+@pytest.mark.parametrize("arch", ["llama", "gemma2"])
+def test_loss_in_chunks_matches_the_models_own(arch, tiny_model, capsys):
+    """Qwen3.5/3.8 (248K tokens) and Gemma 4 (262K) need ~1 GB of fp32 logits per 1024-token row: the chunked loss
+    gives the same loss and gradients without them (measured: same for the real Gemma 4 and Qwen3.8 layouts too)."""
+    import torch
+    from transformers import AutoModelForCausalLM
+
+    from myllm.training import train
+
+    if arch == "llama":
+        model = AutoModelForCausalLM.from_pretrained(tiny_model, dtype=torch.float32)
+    else:
+        model = _tiny_config_model(arch)
+    model = _lora(model)
+    batch = _batch(300)
+    own, own_grads = _loss_and_grads(model, lambda b: model(**b).loss, batch)
+    loss_fn = train.make_loss(model, {"chunked_loss": 7, "batch_size": 2, "max_seq_len": 40}, torch.device("cpu"),
+                              torch)
+    assert "Loss computed in chunks of 7 tokens" in capsys.readouterr().out
+    loss, grads = _loss_and_grads(model, loss_fn, batch)
+    assert loss == pytest.approx(own, rel=1e-5)
+    assert grads.keys() == own_grads.keys() and any(g.abs().sum() > 0 for g in grads.values())
+    for name, grad in grads.items():
+        assert torch.allclose(grad, own_grads[name], rtol=1e-4, atol=1e-8), name
+    with torch.no_grad():  # validation
+        assert loss_fn(batch).item() == pytest.approx(own, rel=1e-5)
+    if arch == "gemma2":  # the chunks apply Gemma's soft cap: without it the loss would be another
+        config = model.get_base_model().config
+        config.final_logit_softcapping = None
+        assert abs(model(**batch).loss.item() - own) > 0.1
+        config.final_logit_softcapping = 0.5
+
+
+@needs_torch
+def test_loss_in_chunks_only_when_it_is_needed_and_safe(tiny_model, capsys):
+    import torch
+    from transformers import AutoModelForCausalLM
+
+    from myllm.training import train
+
+    cpu = torch.device("cpu")
+    llama = AutoModelForCausalLM.from_pretrained(tiny_model, dtype=torch.float32)
+    cfg = {"batch_size": 2, "max_seq_len": 40}
+    # "auto": a 400-token vocabulary's logits are tiny next to the memory -> the model's own loss
+    for setting in ("auto", False, "off"):
+        loss_fn = train.make_loss(llama, {**cfg, "chunked_loss": setting}, cpu, torch)
+        assert loss_fn(_batch(300)).item() == pytest.approx(llama(**_batch(300)).loss.item())
+    assert "Loss computed in chunks" not in capsys.readouterr().out
+    # Cohere scales its logits: not replicated in chunks, so its own loss even when chunks are asked for
+    cohere = _tiny_config_model("cohere")
+    loss_fn = train.make_loss(cohere, {**cfg, "chunked_loss": 7}, cpu, torch)
+    assert loss_fn(_batch(300)).item() == pytest.approx(cohere(**_batch(300)).loss.item())
+    assert "Loss computed in chunks" not in capsys.readouterr().out
+
+
+def test_chunked_loss_setting_reaches_the_trainer(client):
+    model = make_model(client, "bot")
+    ds_id = upload(client, "chat", "train", TRAIN_ROWS)
+    for value in ("auto", False):
+        r = client.post("/api/jobs/train/bundle", json=_train_body(model["id"], ds_id, "some/base", chunked_loss=value))
+        assert r.status_code == 200, r.text
+        with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
+            assert json.loads(zf.read("config.json"))["chunked_loss"] == value
+    r = client.post("/api/jobs/train/bundle", json=_train_body(model["id"], ds_id, "some/base", chunked_loss="x"))
+    assert r.status_code == 422
+
+
+@pytest.mark.slow
+@needs_torch
+def test_training_with_the_loss_in_chunks(tiny_model, tmp_path):
+    """The whole trainer (accumulation, validation, saving) with the loss forced into chunks."""
+    script = Path(__file__).resolve().parent.parent / "myllm" / "training" / "train.py"
+    rows = [json.loads(line) for line in TRAIN_ROWS.splitlines()]
+    data = tmp_path / "data.jsonl"
+    data.write_text("\n".join(json.dumps(r if "messages" in r else {"messages": [
+        {"role": "user", "content": r["prompt"]}, {"role": "assistant", "content": r["completion"]}]}) for r in rows))
+    cfg = {"base_model": str(tiny_model), "dataset_path": str(data), "output_dir": str(tmp_path / "out"),
+           "epochs": 2, "batch_size": 4, "grad_accum": 2, "max_seq_len": 64, "lora_r": 4, "lora_alpha": 8,
+           "learning_rate": 0.005, "val_split": 0.2, "merge": False, "chunked_loss": 16}
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    proc = subprocess.run([sys.executable, str(script), "--config", str(tmp_path / "config.json")],
+                          capture_output=True, text=True, timeout=300)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "Loss computed in chunks of 16 tokens" in proc.stdout
+    saved = json.loads((tmp_path / "out" / "metrics.json").read_text())
+    assert saved["metrics"]["final_loss"] is not None and saved["metrics"]["best_val_loss"] is not None
+    assert saved["history"][-1]["loss"] < saved["history"][0]["loss"]

@@ -36,6 +36,7 @@ TRAIN_KEYS = (
     "method", "epochs", "learning_rate", "batch_size", "grad_accum", "max_seq_len", "lora_r", "lora_alpha",
     "lora_dropout", "lora_target_modules", "warmup_ratio", "weight_decay", "val_split", "seed", "max_steps",
     "gradient_checkpointing", "train_on_prompt", "precision", "logging_steps", "max_grad_norm", "sample_prompts",
+    "chunked_loss",
 )
 # The trainer runs in its own process group: Ctrl+C in the server's terminal reaches the server only, which then
 # stops the trainer itself (and marks the job as interrupted).

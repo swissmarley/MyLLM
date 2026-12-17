@@ -126,6 +126,8 @@ class FakeOpenAIServer:
         self.down = False
         self.api_key: str | None = None  # set -> requests without this bearer token get a 401
         self.refuse_lora: str | None = None  # set -> loading an adapter fails with this message (like vLLM's 400)
+        # set -> other reasoning efforts are refused, like vLLM does for Qwen 4 without --reasoning-effort-map
+        self.efforts: tuple[str, ...] | None = None
 
     @property
     def chats(self) -> list[dict]:
@@ -171,6 +173,12 @@ class FakeOpenAIServer:
         if model not in self.models and model not in self.adapters:
             return httpx.Response(404, json={"error": {"message": f"The model `{model}` does not exist.",
                                                        "type": "NotFoundError", "code": 404}})
+        effort = body.get("reasoning_effort")
+        if self.efforts and effort and {"none": "off"}.get(effort, effort) not in self.efforts:
+            known = ", ".join(repr(e) for e in self.efforts)
+            return httpx.Response(400, json={"error": {"message": f"unsupported reasoning_effort value: {effort!r}, "
+                                                                  f"expected one of ({known})",
+                                                       "type": "BadRequestError", "code": 400}})
         last = body["messages"][-1]
         content = last.get("content") or ""
         if isinstance(content, list):

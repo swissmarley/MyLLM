@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from conftest import FakeOpenAIServer, make_model, wait_for_job
 from myllm.app import create_app
-from myllm.backends.openai_compat import api_base, request_body
+from myllm.backends.openai_compat import api_base, known_effort, request_body
 from myllm.config import Settings, parse_services
 from myllm.services import maintenance
 
@@ -70,6 +70,64 @@ def test_api_base_and_request_body():
         body = request_body("m", [], {"reasoning_effort": "none"}, None, kind=kind, stream=False)
         assert "chat_template_kwargs" not in body
         assert ("reasoning_effort" in body) is (kind != "tgi")
+
+
+def test_known_effort():
+    """The efforts a model knows, as vLLM's front ends list them when they refuse another one."""
+    python = "gpu (vLLM): unsupported reasoning_effort value: 'medium', expected one of ('xhigh', 'high', 'low', 'off')"
+    rust = 'unsupported Qwen4 reasoning_effort "medium"; expected xhigh, high, low, or off'
+    assert [known_effort(e, python) for e in ("medium", "minimal", "max", "MEDIUM")] == ["high", "low", "xhigh", "high"]
+    assert known_effort("medium", rust) == "high"
+    assert known_effort("minimal", "reasoning_effort=minimal is not supported by Harmony. Supported values are: low, "
+                                   "medium, high.") == "low"
+    assert known_effort("none", "DeepSeek V4 reasoning_effort must be minimal, low, medium, high, xhigh, or max, "
+                                "got none") == "minimal"
+    # known efforts, other refusals, unknown names: nothing to change
+    assert known_effort("high", python) is None and known_effort("none", python) is None
+    assert known_effort("high", "Unexpected reasoning effort high.") is None
+    assert known_effort("medium", "The model `x` does not exist.") is None
+    assert known_effort("turbo", python) is None
+
+
+def test_service_retries_with_an_effort_the_model_knows(client, fake_vllm, caplog):
+    """vLLM refuses the efforts Qwen 4 does not know unless started with --reasoning-effort-map: MyLLM asks again
+    with the closest one it knows, streamed or not, and says so once in its log."""
+    add_gpu(client)
+    fake_vllm.efforts = ("xhigh", "high", "low", "off")
+    for stream in (False, True):
+        before = len(fake_vllm.chats)
+        r = chat(client, reasoning_effort="medium", stream=stream)
+        assert r.status_code == 200, r.text
+        assert [c["reasoning_effort"] for c in fake_vllm.chats[before:]] == ["medium", "high"]
+        if stream:
+            text = "".join(e["choices"][0]["delta"].get("content") or "" for e in sse_events(r.text)
+                           if e != "[DONE]" and e.get("choices"))
+        else:
+            text = r.json()["choices"][0]["message"]["content"]
+        assert text == "Qwen/Qwen4-35B-A3B says: hello"
+    assert sum("does not know the reasoning effort 'medium', 'high' is used" in m for m in caplog.messages) == 1
+    before = len(fake_vllm.chats)
+    assert chat(client, reasoning_effort="off").status_code == 200  # known: sent once
+    assert [c["reasoning_effort"] for c in fake_vllm.chats[before:]] == ["none"]
+    # the closest may be far; with nothing MyLLM knows in the list, the service's error is passed on
+    fake_vllm.efforts = ("xhigh",)
+    r = chat(client, reasoning_effort="low")
+    assert r.status_code == 200 and fake_vllm.chats[-1]["reasoning_effort"] == "xhigh"
+    fake_vllm.efforts = ("bogus",)
+    r = chat(client, reasoning_effort="low")
+    assert r.status_code == 400 and "unsupported reasoning_effort value: 'low'" in r.text
+
+
+def test_vllm_rust_front_end_is_recognised(settings, fake_ollama):
+    """vLLM 0.36 serves text-only models with its Rust front end, which says "vllm-frontend-rs" in owned_by."""
+    rust = FakeOpenAIServer(owned_by="vllm-frontend-rs")
+    app = create_app(settings, ollama_transport=httpx.MockTransport(fake_ollama.handler),
+                     service_transport=httpx.MockTransport(rust.handler))
+    with TestClient(app) as c:
+        c.headers.update({"Authorization": "Bearer test-admin-token"})
+        service = add_gpu(c)
+        assert service["detected_kind"] == "vllm" and service["supports_lora"] is True
+        assert chat(c, top_k=20).status_code == 200 and rust.chats[-1]["top_k"] == 20  # vLLM's extras are sent
 
 
 def test_parse_services_env():
@@ -351,9 +409,15 @@ def test_lora_targets_are_checked(client, fake_vllm):
     client.post("/api/services", json={"name": "cpu", "base_url": "http://cpu.test:8080", "kind": "llamacpp"})
     r = train("cpu")
     assert r.status_code == 400 and "cannot load LoRA adapters" in r.json()["detail"]
+    assert "set its kind" not in r.json()["detail"]  # its kind was set: no doubt about it
     r = client.post(f"/api/models/{model['id']}/import", data={"target": "cpu"},
                     files={"file": ("a.tar.gz", tar_gz(ADAPTER_ARCHIVE), "application/gzip")})
     assert r.status_code == 400 and "cannot load LoRA adapters" in r.json()["detail"]
+    fake_vllm.owned_by = "acme"  # kind auto and not recognised: it may be vLLM all the same
+    assert client.post("/api/services", json={"name": "gpu3", "base_url": "http://gpu3.test:8000"}).status_code == 201
+    r = train("gpu3")
+    assert r.status_code == 400 and "If it is one, set its kind to vllm or sglang" in r.json()["detail"]
+    fake_vllm.owned_by = "vllm"
     fake_vllm.down = True  # kind auto and never reached: MyLLM cannot tell whether it loads adapters
     assert client.post("/api/services", json={"name": "gpu2", "base_url": "http://gpu2.test:8000"}).status_code == 201
     r = train("gpu2")

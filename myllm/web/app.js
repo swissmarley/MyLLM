@@ -837,6 +837,8 @@ const SERVICE_KINDS = [["auto", "recognise automatically"], ["vllm", "vLLM"], ["
 const SERVICE_HELP = `<details style="margin-top:12px"><summary>How to start a server for MyLLM</summary><pre># vLLM (Linux + NVIDIA/AMD GPU) - then URL http://&lt;host&gt;:8000/v1
 vllm serve Qwen/Qwen2.5-7B-Instruct --port 8000 --enable-auto-tool-choice --tool-call-parser hermes
 #   reasoning models: add --reasoning-parser &lt;family&gt; (e.g. qwen3) so the thinking comes back separately
+#   Qwen 4: vLLM newer than 0.35 (nightly), --trust-remote-code --tool-call-parser qwen4 --reasoning-parser qwen4
+#   vLLM compiles kernels when it starts: it needs gcc and Python's headers (apt install gcc python3-dev)
 #   to deploy MyLLM fine-tunes as LoRA adapters: add --enable-lora --max-lora-rank 64
 #   and set VLLM_ALLOW_RUNTIME_LORA_UPDATING=True in vLLM's environment
 
