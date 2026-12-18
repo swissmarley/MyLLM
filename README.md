@@ -271,9 +271,13 @@ adapters.
 
 vLLM compiles some of its GPU kernels (Triton, FlashInfer) when it starts a model, so the machine needs a C
 compiler and Python's headers (`sudo apt install gcc python3-dev` on Debian and Ubuntu). Without them vLLM stops
-with `RuntimeError: Failed to find C compiler`; slim container images and rented GPU boxes often lack both. From
-vLLM 0.36, text-only models are served by a new Rust front end (`VLLM_USE_RUST_FRONTEND=0` brings back the Python
-one); MyLLM recognises both, and both load LoRA adapters at runtime.
+with `RuntimeError: Failed to find C compiler`; slim container images and rented GPU boxes often lack both. On a
+fresh machine the first start with `--enable-lora` also compiles the LoRA kernels: Qwen3-0.6B took over 3½ minutes
+on a 4-core GPU box (vLLM 0.36 nightly), so wait until `/v1/models` answers before deploying adapters.
+
+From vLLM 0.36, text-only models are served by a new Rust front end; MyLLM recognises it as vLLM, and it has the
+same endpoints for LoRA adapters. LoRA deployment has been tried with the Python front end, though: if adapters
+misbehave on the Rust one, start vLLM with `VLLM_USE_RUST_FRONTEND=0` to get the Python front end back.
 
 **Qwen 4** needs a vLLM newer than 0.35 (in December 2026, the nightly build) and its own parsers:
 

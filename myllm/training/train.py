@@ -395,6 +395,19 @@ def merge_device_map(base_model: str, torch) -> dict:
     return {}
 
 
+def gpu_memory_bytes(device, torch) -> int | None:
+    """The GPU memory this process may use: the card's, or the share it is limited to
+    (torch.cuda.set_per_process_memory_fraction). None if it cannot be told: it is only an estimate, never a reason
+    to stop a training run."""
+    try:
+        index = device.index if device.index is not None else torch.cuda.current_device()  # PyTorch wants a number
+        memory = torch.cuda.get_device_properties(index).total_memory
+        fraction = getattr(torch.cuda, "get_per_process_memory_fraction", None)
+        return int(memory * (fraction(index) if fraction else 1.0))
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def make_loss(model, cfg: dict, device, torch):
     """The training loss for a batch: the model's own (model(**batch).loss), or the same loss computed in chunks
     when the logits would take much memory.
@@ -430,12 +443,7 @@ def make_loss(model, cfg: dict, device, torch):
     if parent is None:
         return plain
     full = cfg["batch_size"] * cfg["max_seq_len"] * vocab * 4  # float32 logits of a full batch
-    if device.type == "cuda":
-        memory = torch.cuda.get_device_properties(device).total_memory
-        fraction = getattr(torch.cuda, "get_per_process_memory_fraction", None)  # a process limited to a part
-        memory = int(memory * (fraction(device) if fraction else 1.0))
-    else:
-        memory = available_memory_bytes() or 1 << 40
+    memory = (gpu_memory_bytes(device, torch) if device.type == "cuda" else available_memory_bytes()) or 1 << 40
     if setting not in ("true", "on", "yes", "1") and full <= 0.05 * memory:
         return plain
     chunk = tokens or max(32, (128 << 20) // (vocab * 4))  # ~128 MB of float32 logits at a time

@@ -576,6 +576,48 @@ def test_loss_in_chunks_only_when_it_is_needed_and_safe(tiny_model, capsys):
     assert "Loss computed in chunks" not in capsys.readouterr().out
 
 
+@needs_torch
+def test_loss_in_chunks_on_auto_counts_the_gpu_memory_the_process_may_use(tiny_model, capsys):
+    """On a GPU, "auto" weighs the logits against the memory the trainer may use: the card's, or the share it is
+    limited to. PyTorch wants the GPU's number to tell that share (torch.device("cuda") alone is refused: a GPU run
+    failed on it), so the stub card below refuses it too."""
+    import torch
+    from transformers import AutoModelForCausalLM
+
+    from myllm.training import train
+
+    class Cuda:  # an 8 GiB card, with PyTorch's rules for device arguments
+        fraction = 1.0
+
+        def current_device(self):
+            return 0
+
+        def get_device_properties(self, device):
+            return type("Properties", (), {"total_memory": 8 << 30})()
+
+        def get_per_process_memory_fraction(self, device=None):
+            if isinstance(device, torch.device) and device.index is None:
+                raise ValueError(f"Expected a torch.device with a specified index or an integer, but got:{device}")
+            return self.fraction
+
+    class Torch:  # torch, with that card
+        cuda = Cuda()
+
+        def __getattr__(self, name):
+            return getattr(torch, name)
+
+    stub = Torch()
+    llama = AutoModelForCausalLM.from_pretrained(tiny_model, dtype=torch.float32)
+    cfg = {"batch_size": 1, "max_seq_len": 190_000}  # 0.3 GB of logits: under 5% of 8 GiB, over 5% of 4 GiB
+    train.make_loss(llama, cfg, torch.device("cuda"), stub)
+    assert "Loss computed in chunks" not in capsys.readouterr().out
+    stub.cuda.fraction = 0.5  # the trainer may use half of the card
+    train.make_loss(llama, cfg, torch.device("cuda"), stub)
+    assert "Loss computed in chunks" in capsys.readouterr().out
+    stub.cuda.get_device_properties = None  # an estimate that fails never stops the training: the model's own loss
+    assert train.gpu_memory_bytes(torch.device("cuda"), stub) is None
+
+
 def test_chunked_loss_setting_reaches_the_trainer(client):
     model = make_model(client, "bot")
     ds_id = upload(client, "chat", "train", TRAIN_ROWS)
