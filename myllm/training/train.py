@@ -432,6 +432,8 @@ def make_loss(model, cfg: dict, device, torch):
     full = cfg["batch_size"] * cfg["max_seq_len"] * vocab * 4  # float32 logits of a full batch
     if device.type == "cuda":
         memory = torch.cuda.get_device_properties(device).total_memory
+        fraction = getattr(torch.cuda, "get_per_process_memory_fraction", None)  # a process limited to a part
+        memory = int(memory * (fraction(device) if fraction else 1.0))
     else:
         memory = available_memory_bytes() or 1 << 40
     if setting not in ("true", "on", "yes", "1") and full <= 0.05 * memory:
